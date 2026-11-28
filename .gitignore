@@ -5,6 +5,7 @@ dist
 site-b
 source-b
 *.sh
+!midi2clean_opus.sh
 node_modules
 dramatic-prompts
 1
