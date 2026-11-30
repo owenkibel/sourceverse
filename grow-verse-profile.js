@@ -2,17 +2,21 @@ import fs from 'fs/promises';
 import path from 'path';
 import ogs from 'open-graph-scraper';
 import { firefox } from 'playwright';
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GROK_MODEL,
+  resolveModelFromArgs,
+  callGeminiText
+} from './model-registry.js';
 
 const PROFILES_DIR = path.join(process.cwd(), 'author-profiles');
-const DEFAULT_GEMINI_MODEL = 'gemini-3.8-flash';
-const DEFAULT_GROK_MODEL = 'grok-4.7';
 
 const args = process.argv.slice(2);
 const authorArg = args.find(a => a.startsWith('--author='))?.split('=').slice(1).join('=').trim();
 const urlArg = args.find(a => a.startsWith('--url='))?.split('=').slice(1).join('=').trim();
 const urlsFileArg = args.find(a => a.startsWith('--urls-file='))?.split('=').slice(1).join('=').trim();
-const useGrok = args.includes('--grok');
-const modelArg = args.find(a => a.startsWith('--model='))?.split('=')[1];
+const allowPaidPreview = args.includes('--allow-paid-preview');
+const selectedModelSpec = resolveModelFromArgs(args, DEFAULT_GEMINI_MODEL);
 
 const slugify = (t) =>
   (t || 'author')
@@ -251,11 +255,120 @@ function extractMainArticleText(html) {
     .replace(/<(nav|footer|header|aside|script|style|form)[\s\S]*?>[\s\S]*?<\/\1>/gi, '');
 }
 
+async function fetchSubstackPostDirect(rawUrl) {
+  const cleanUrl = String(rawUrl || '')
+    .trim()
+    .replace(/^https?:\/\/[^/]+\.cdn\.ampproject\.org\/[vc]\/(s\/)?/i, 'https://')
+    .replace(/\.amp(\?.*|#.*)?$/i, '');
+
+  let apiUrl = null;
+  let lookupLabel = '';
+
+  // 1. Substack Reader URL: https://substack.com/@user/p-123456 or /home/post/p-123456
+  const readerIdMatch = cleanUrl.match(
+    /^https?:\/\/(?:www\.)?substack\.com\/(?:@[^/]+|home\/post)\/p-(\d+)/i
+  );
+  if (readerIdMatch) {
+    apiUrl = `https://substack.com/api/v1/posts/by-id/${readerIdMatch[1]}`;
+    lookupLabel = `Substack API (by-id:${readerIdMatch[1]})`;
+  } else {
+    // 2. Canonical Substack or custom-domain post URL: https://<host>/p/<slug>
+    try {
+      const parsed = new URL(cleanUrl);
+      const slugMatch = parsed.pathname.match(/^\/p\/([^/?#]+)\/?$/i);
+      if (slugMatch && slugMatch[1]) {
+        const slug = slugMatch[1];
+        apiUrl = `https://${parsed.hostname}/api/v1/posts/${encodeURIComponent(slug)}`;
+        lookupLabel = `Substack API (${parsed.hostname}/p/${slug})`;
+      }
+    } catch (_) {}
+  }
+
+  if (!apiUrl) return null;
+
+  try {
+    const res = await fetch(apiUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Sourceverse-Substack-Extractor',
+        'Accept': 'application/json'
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!res.ok) return null;
+
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('json')) return null;
+
+    const data = await res.json();
+    const post = data?.post || data;
+    if (!post || typeof post !== 'object') return null;
+
+    const bodyHtml = post.body_html || '';
+    const fallbackText = post.truncated_body_text || '';
+    if (!bodyHtml && !fallbackText) return null;
+
+    let text = '';
+    if (bodyHtml) {
+      const cleanedHtml = bodyHtml
+        .replace(/<div[^>]*class="[^"]*subscription-widget[^"]*"[^>]*>[\s\S]*?<\/div>/gi, '')
+        .replace(/<button[\s\S]*?<\/button>/gi, '');
+      const { convert } = await import('html-to-text');
+      text = convert(cleanedHtml, {
+        wordwrap: false,
+        selectors: [
+          { selector: 'a', options: { ignoreHref: true } },
+          { selector: 'img', format: 'skip' }
+        ]
+      })
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    } else {
+      text = String(fallbackText).trim();
+    }
+
+    if (text.length < 60) return null;
+
+    const audience = post.audience || 'everyone';
+    const reportedWords = Number(post.wordcount) || 0;
+    const extractedWords = text.split(/\s+/).filter(Boolean).length;
+    const isPaywalled = audience === 'only_paid' || audience === 'founding';
+    const isTruncated =
+      isPaywalled &&
+      ((reportedWords > 0 && extractedWords < reportedWords * 0.65) || extractedWords < 350);
+
+    return {
+      title: String(post.title || 'Substack Post').trim(),
+      subtitle: String(post.subtitle || '').trim(),
+      text,
+      canonicalUrl: post.canonical_url || cleanUrl,
+      audience,
+      reportedWords,
+      extractedWords,
+      isPaywalled,
+      isTruncated,
+      coverImage: post.cover_image || null,
+      method: `${lookupLabel}${isTruncated ? ` [PAYWALLED PREVIEW ${extractedWords}/${reportedWords || '?'}w]` : ''}`
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
 async function scrapeColumnText(rawUrl) {
   const url = rawUrl
     .replace(/^https?:\/\/[^/]+\.cdn\.ampproject\.org\/[vc]\/(s\/)?/i, 'https://')
     .replace(/\.amp(\?.*|#.*)?$/i, '');
   console.log(`\n🔎 Extracting column text from: ${url}`);
+
+  // 1. Direct Substack JSON API extraction (/api/v1/posts/<slug> and Reader /p-<id>)
+  if (!isXUrl(url)) {
+    const sub = await fetchSubstackPostDirect(url);
+    if (sub?.text) {
+      console.log(`   ✅ Extracted ${sub.text.length} chars (${sub.extractedWords}w) via ${sub.method}.`);
+      return sub;
+    }
+  }
 
   let fxFallback = null;
   if (isXUrl(url)) {
@@ -397,19 +510,21 @@ async function evolveProfileWithLLM(authorName, existingProfile, columnData, sou
 
   const systemPrompt = `You are a master literary critic, prosodist, and prompt architect.
 Your task is to answer a specific counterfactual question across successive readings of a columnist's prose:
-"If ${authorName} wrote in formal metrical verse instead of prose—without losing any of their understatement, cognitive posture, dry humor, or syntactic rhythm—what exact genre of verse would they write, and what system prompt will reliably reproduce that poetic voice?"
+"If ${authorName} wrote in formal metrical verse instead of prose—without losing any of their understatement, cognitive posture, dry humor, or syntactic rhythm—what exact genres of verse would they write, and what system prompt will reliably reproduce that poetic voice?"
 
 ### AVAILABLE VERSE GENRE TAXONOMY (AUTO-MATCH PERSONA)
 ${VERSE_GENRE_TAXONOMY}
 ${genreConstraintDirective}
 
 ### RULES FOR ITERATIVE PROMPT GROWTH (READING #${iterationNum})
-1. **Separate Invariant Voice from Topical & Biographical Content:** Do NOT hardcode specific anecdotes, resume titles, committees, or closing jokes from a single article (e.g., specific pets, panels, or advisory boards) as mandatory elements for every poem. Extract *how* the author thinks, frames premises, qualifies claims, and lands observations so the prompt works cleanly on any topic.
-2. **Preserve & Refine:** If an existing profile is provided (Readings 1..${iterationNum - 1}), keep its strongest insights, prune anything that proved too narrow, and sharpen the rhetorical specifications based on the new sample.
-3. **Elastic Acoustic Scansion (No Rigid Syllable-Counting Traps):** Frame metrical rules in terms of natural stress beats, acoustic swing, and stanzaic architecture rather than rigid integer syllable-policing. Explicitly allow classical prosodic substitutions (such as initial trochaic inversions or natural elisions on modern names/terms) so downstream verse models compose smoothly by ear without getting stuck in syllable-counting loops.
-4. **Strict Anti-Patterns:** Define what a verse adaptation of ${authorName} must NEVER do (e.g., never use bombastic exclamation marks, never pad lines with archaic "doth/thee/thou", never turn dry understatement into broad slapstick).
-5. **Produce a Complete, Self-Contained "masterVersePrompt":** Write the exact system/instruction prompt that another script (generate-links8.js) will use to rewrite a full column by ${authorName} into verse.
-6. **Calibration Stanza:** Write a single 4-to-8 line sample stanza adapting one moment from the current text using your newly evolved prompt to prove the meter and tone.`;
+1. **Separate Invariant Voice from Topical & Biographical Content:** Do NOT hardcode specific anecdotes, resume titles, committees, or closing jokes from a single article as mandatory elements for every poem. Extract *how* the author thinks, frames premises, qualifies claims, and lands observations so the prompt works cleanly on any topic.
+2. **Primary + Secondary Verse Form:** Assign a **primaryGenreKey** for the author's signature long-form essay voice, AND a distinct **secondaryGenreKey** suited to a contrasting register or piece length (e.g., high-gravity declamatory indictment vs. conversational epistle, or punchy epigrams for short posts). Explain clearly in "whenToUseSecondary" when to invoke the secondary form.
+3. **Verbatim Voice Exemplars (3 to 5 Micro-Excerpts):** Maintain a curated bank of **3 to 5 short, strictly verbatim 1–2 sentence prose quotes** copied directly from ${authorName}'s columns that best capture their authentic rhythm, irony, or lexical turn. When an existing profile already has exemplars, keep the strongest prior quotes and add/swap in 1–2 standout verbatim sentences from the new column (capped at 5 total). Never invent or paraphrase quotes.
+4. **Preserve, Refine & Prevent Prompt Bloat:** If an existing profile is provided (Readings 1..${iterationNum - 1}), keep its strongest insights, prune anything overly narrow, and keep "masterVersePrompt" crisp and tightly focused (~220–360 words max) so it never bloats across repeated readings.
+5. **Elastic Acoustic Scansion (No Rigid Syllable-Counting Traps):** Frame metrical rules in terms of natural stress beats, acoustic swing, and stanzaic architecture rather than rigid integer syllable-policing. Explicitly allow classical prosodic substitutions (such as initial trochaic inversions or natural elisions on modern names/terms) so downstream verse models compose smoothly by ear.
+6. **Strict Anti-Patterns:** Define what a verse adaptation of ${authorName} must NEVER do (e.g., never use bombastic exclamation marks, never pad lines with archaic "doth/thee/thou", never turn dry understatement into broad slapstick).
+7. **Produce a Complete, Self-Contained "masterVersePrompt":** Write the exact system/instruction prompt that generate-links9.js will use to rewrite a full column by ${authorName} into verse.
+8. **Calibration Stanza:** Write a single 4-to-8 line sample stanza adapting one moment from the current text using your newly evolved prompt to prove the meter and tone.`;
 
   const userPayload = `AUTHOR: ${authorName}
 READING NUMBER: #${iterationNum}
@@ -421,6 +536,7 @@ ${
         {
           verseGenreMatch: existingProfile.verseGenreMatch,
           stylisticInvariants: existingProfile.stylisticInvariants,
+          voiceExemplars: existingProfile.voiceExemplars || [],
           antiPatterns: existingProfile.antiPatterns,
           masterVersePrompt: existingProfile.masterVersePrompt
         },
@@ -437,27 +553,38 @@ Return a valid JSON object matching this exact structure:
 {
   "verseGenreMatch": {
     "primaryGenreKey": "One of the taxonomy keys (e.g. HORATIAN_EPISTOLARY_COUPLETS or AUDENESQUE_SOCIETY_QUATRAINS)",
-    "formLabel": "Human-readable name of the poetic form",
-    "meterAndStanza": "Exact meter, syllable targets, caesura placement, and rhyme scheme",
-    "rationale": "Why this poetic form is the exact acoustic analogue of ${authorName}'s prose cadence"
+    "formLabel": "Human-readable name of the primary poetic form",
+    "meterAndStanza": "Exact meter, stress-beat swing, caesura placement, and rhyme scheme for the primary form",
+    "rationale": "Why this primary poetic form is the exact acoustic analogue of ${authorName}'s prose cadence",
+    "secondaryGenreKey": "A distinct taxonomy key for an alternate register or shorter/higher-gravity piece",
+    "secondaryFormLabel": "Human-readable name of the secondary poetic form",
+    "secondaryMeterAndStanza": "Exact meter, beat pattern, and rhyme scheme for the secondary form",
+    "whenToUseSecondary": "1 sentence explaining when generate-links9.js --secondary-form should use this form"
   },
   "stylisticInvariants": {
     "ironicTemperature": "How understatement, litotes, snark, or deadpan detachment operates in their sentences",
     "openingAndClosingMoves": "How they typically enter an argument and how they land a final point",
     "lexicalAndSyntacticHabits": "Characteristic diction, clause structure, parentheticals, and register shifts"
   },
+  "voiceExemplars": [
+    {
+      "quote": "Exact verbatim 1-2 sentence excerpt copied from the author's prose",
+      "device": "Brief label of the rhetorical/cadence move shown here",
+      "sourceTitle": "Title of the column this quote came from"
+    }
+  ],
   "antiPatterns": [
     "Explicit rule 1 of what the verse adaptation must avoid",
     "Explicit rule 2..."
   ],
   "deltaSummary": "1-2 sentences describing what Reading #${iterationNum} added, confirmed, or refined in the prompt",
-  "masterVersePrompt": "The complete, detailed system prompt to be injected into generate-links7.js when rewriting any column by ${authorName} into verse. Must specify exact stanza form, meter, rhyme discipline, tone, understatement rules, and anti-patterns.",
+  "masterVersePrompt": "The complete, concise (~220-360 words) system prompt to be injected into generate-links9.js when rewriting any column by ${authorName} into verse. Must specify stanza form, acoustic meter, rhyme discipline, tone, understatement rules, and anti-patterns.",
   "calibrationStanza": "A 4-8 line verse sample adapting a thought from the current column in this exact style"
 }`;
 
-if (useGrok) {
+  if (selectedModelSpec.provider === 'xai') {
     if (!process.env.XAI_API_KEY) throw new Error("XAI_API_KEY missing for --grok");
-    const model = modelArg || DEFAULT_GROK_MODEL;
+    const model = selectedModelSpec.id || DEFAULT_GROK_MODEL;
     console.log(`🧠 Evolving verse profile with Grok (${model}) [reasoning_effort: low]...`);
     const res = await fetch('https://api.x.ai/v1/chat/completions', {
       method: 'POST',
@@ -490,62 +617,14 @@ if (useGrok) {
       modelUsed: model
     };
   } else {
-    const apiKey = process.env.GEMINI_API_KEY1 || process.env.GEMINI_API_KEY;
-    if (!apiKey) throw new Error("GEMINI_API_KEY1 missing");
-
-    let model = modelArg || DEFAULT_GEMINI_MODEL; // Defaults to gemini-3.8-flash for Phase 1
-    if (args.includes('--3.5-lite') || args.includes('--flash-lite')) model = 'gemini-3.5-flash-lite';
-    if (args.includes('--3.8-flash')) model = 'gemini-3.8-flash';
-    if (args.includes('--4-argon') || args.includes('--argon')) model = 'gemini-4-argon';
-
-    const PHASE1_MODEL_CONFIGS = {
-      'gemini-3.5-flash-lite': {
-        temperature: 0.5,
-        thinkingConfig: { thinkingLevel: 'minimal' }
-      },
-      'gemini-3.8-flash': {
-        temperature: 0.5,
-        thinkingConfig: { thinkingLevel: 'low' }
-      },
-      'gemini-4-argon': {
-        thinkingConfig: { thinkingLevel: 'low' }
-      }
-    };
-
-    const selectedConfig = PHASE1_MODEL_CONFIGS[model] || PHASE1_MODEL_CONFIGS['gemini-3.8-flash'];
+    const model = selectedModelSpec.provider === 'gemini' ? selectedModelSpec.id : DEFAULT_GEMINI_MODEL;
     console.log(`🧠 Evolving verse profile with Gemini (${model})...`);
-
-    const GEMINI_VERSE_SAFETY = [
-  { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-  { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-  { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-  { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
-];
-
-    const res = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: systemPrompt }] },
-          contents: [{ parts: [{ text: userPayload }] }],
-           safetySettings: GEMINI_VERSE_SAFETY,
-          generationConfig: {
-            ...selectedConfig,
-            responseMimeType: 'application/json'
-          }
-        })
-      }
-    );
-    if (!res.ok) throw new Error(`Gemini HTTP ${res.status}: ${await res.text()}`);
-    const data = await res.json();
-    const rawJson = (data.candidates?.[0]?.content?.parts || [])
-      .filter(p => !p.thought && typeof p.text === 'string')
-      .map(p => p.text)
-      .join('');
-    if (!rawJson) throw new Error("Empty JSON response from Gemini.");
-// Inside evolveProfileWithLLM in grow-verse-profile.js:
+    const rawJson = await callGeminiText(model, {
+      systemInstruction: systemPrompt,
+      prompt: userPayload,
+      responseMimeType: 'application/json',
+      maxOutputTokens: 8192
+    });
     const cleanJson = rawJson
       .replace(/^```(?:json)?\s*/i, '')
       .replace(/\s*```$/i, '')
@@ -577,12 +656,33 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
     return;
   }
 
+  if (columnData.isTruncated && !allowPaidPreview) {
+    console.warn(
+      `⚠️  Skipping paywalled Substack preview (${columnData.extractedWords}/${columnData.reportedWords || '?'} words, audience=${columnData.audience}): ${targetUrl}`
+    );
+    console.warn(`   Pass --allow-paid-preview if you explicitly want to train on the preview excerpt.`);
+    return;
+  }
+
   const { parsed, modelUsed } = await evolveProfileWithLLM(
     authorName,
     existingProfile,
     columnData,
     targetUrl
   );
+
+  // Sanitize and cap verbatim voice exemplars at 5
+  const rawExemplars = Array.isArray(parsed.voiceExemplars)
+    ? parsed.voiceExemplars
+    : (existingProfile?.voiceExemplars || []);
+  const voiceExemplars = rawExemplars
+    .filter(ex => ex && typeof ex.quote === 'string' && ex.quote.trim().length > 15)
+    .slice(0, 5)
+    .map(ex => ({
+      quote: ex.quote.trim(),
+      device: String(ex.device || 'Signature cadence').trim(),
+      sourceTitle: String(ex.sourceTitle || columnData.title || '').trim()
+    }));
 
   const readingsCount = (existingProfile?.readingsCount || 0) + 1;
   const ingestedUrls = [...new Set([...(existingProfile?.ingestedUrls || []), targetUrl])];
@@ -595,6 +695,7 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
       title: columnData.title,
       modelUsed,
       genreMatched: parsed.verseGenreMatch?.primaryGenreKey,
+      secondaryGenreMatched: parsed.verseGenreMatch?.secondaryGenreKey || null,
       deltaSummary: parsed.deltaSummary,
       calibrationStanza: parsed.calibrationStanza
     }
@@ -609,6 +710,7 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
     ingestedUrls,
     verseGenreMatch: parsed.verseGenreMatch,
     stylisticInvariants: parsed.stylisticInvariants,
+    voiceExemplars,
     antiPatterns: parsed.antiPatterns,
     masterVersePrompt: parsed.masterVersePrompt,
     latestCalibrationStanza: parsed.calibrationStanza,
@@ -618,15 +720,26 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
   await fs.mkdir(PROFILES_DIR, { recursive: true });
   await fs.writeFile(profilePath, JSON.stringify(updatedProfile, null, 2) + '\n', 'utf8');
 
-  // Also write a human-readable Markdown inspect card
+  const exemplarsMd = voiceExemplars.length > 0
+    ? `\n## Verbatim Voice Exemplars (${voiceExemplars.length}/5)\n\n` +
+      voiceExemplars
+        .map(ex => `- "${ex.quote}" — *${ex.device}* (${ex.sourceTitle})`)
+        .join('\n') +
+      '\n'
+    : '';
+
+  const secondaryLine = parsed.verseGenreMatch?.secondaryGenreKey
+    ? `- **Secondary Verse Genre:** \`${parsed.verseGenreMatch.secondaryGenreKey}\` — ${parsed.verseGenreMatch.secondaryFormLabel} (*${parsed.verseGenreMatch.secondaryMeterAndStanza}*) — ${parsed.verseGenreMatch.whenToUseSecondary || ''}\n`
+    : '';
+
   const mdReport = `# Prosodic Persona Profile: ${authorName} (Reading #${readingsCount})
 
-- **Matched Verse Genre:** \`${parsed.verseGenreMatch.primaryGenreKey}\` — ${parsed.verseGenreMatch.formLabel}
+- **Primary Verse Genre:** \`${parsed.verseGenreMatch.primaryGenreKey}\` — ${parsed.verseGenreMatch.formLabel}
 - **Meter & Stanza:** ${parsed.verseGenreMatch.meterAndStanza}
 - **Rationale:** ${parsed.verseGenreMatch.rationale}
-- **Latest Refinement (Reading #${readingsCount}):** ${parsed.deltaSummary}
-
-## Master Versification Prompt (Injected into \`generate-links7.js\`)
+${secondaryLine}- **Latest Refinement (Reading #${readingsCount}):** ${parsed.deltaSummary}
+${exemplarsMd}
+## Master Versification Prompt (Injected into \`generate-links9.js\`)
 
 \`\`\`text
 ${parsed.masterVersePrompt}
@@ -638,11 +751,15 @@ ${parsed.masterVersePrompt}
   await fs.writeFile(promptMdPath, mdReport, 'utf8');
 
   console.log(`\n======================================================================`);
-  console.log(`✅ [${authorName}] Profile evolved to Reading #${readingsCount}`);
-  console.log(`   🎭 Matched Genre : ${parsed.verseGenreMatch.primaryGenreKey} (${parsed.verseGenreMatch.formLabel})`);
-  console.log(`   📏 Meter Spec    : ${parsed.verseGenreMatch.meterAndStanza}`);
-  console.log(`   🔄 Refinement    : ${parsed.deltaSummary}`);
-  console.log(`   📄 Saved JSON    : ${profilePath}`);
+  console.log(`✅ [${authorName}] Profile evolved to Reading #${readingsCount} [${modelUsed}]`);
+  console.log(`   🎭 Primary Genre   : ${parsed.verseGenreMatch.primaryGenreKey} (${parsed.verseGenreMatch.formLabel})`);
+  if (parsed.verseGenreMatch?.secondaryGenreKey) {
+    console.log(`   🎭 Secondary Genre : ${parsed.verseGenreMatch.secondaryGenreKey} (${parsed.verseGenreMatch.secondaryFormLabel})`);
+  }
+  console.log(`   📏 Meter Spec      : ${parsed.verseGenreMatch.meterAndStanza}`);
+  console.log(`   💬 Voice Exemplars : ${voiceExemplars.length} verbatim micro-excerpt(s) retained`);
+  console.log(`   🔄 Refinement      : ${parsed.deltaSummary}`);
+  console.log(`   📄 Saved JSON      : ${profilePath}`);
   console.log(`----------------------------------------------------------------------`);
   console.log(`📜 Calibration Stanza:\n\n${parsed.calibrationStanza}`);
   console.log(`======================================================================\n`);
@@ -653,7 +770,7 @@ async function main() {
     console.log(`Usage:
   Single URL : bun grow-verse-profile.js --author="Black 101" --url="https://..."
   Batch File : bun grow-verse-profile.js --author="Black 101" --urls-file=black101-urls.txt
-  Options    : --grok (use Grok 4.7 instead of Gemini 3.8 Flash) | --model=gemini-4-argon | --force`);
+  Options    : --4-hydrogen (default) | --4-argon | --3.8-flash | --3.5-lite | --grok | --model=<id> | --genre=<KEY> | --no-horatian | --allow-paid-preview | --force`);
     process.exit(1);
   }
 

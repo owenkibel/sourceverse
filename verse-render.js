@@ -1,5 +1,10 @@
 import fs from 'fs';
 import path from 'path';
+import {
+  DEFAULT_GEMINI_MODEL,
+  resolveModelFromArgs,
+  callGeminiText
+} from './model-registry.js';
 
 const COMFY_URL = "http://127.0.0.1:8188";
 
@@ -15,8 +20,14 @@ const DEFAULT_KREA_VAE  = "qwen_image_vae.safetensors";
 
 function parseCliArgs() {
   const args = process.argv.slice(2);
+  const resolvedPromptModel = resolveModelFromArgs(args, DEFAULT_GEMINI_MODEL);
+  const promptModel = resolvedPromptModel.provider === 'gemini'
+    ? resolvedPromptModel.id
+    : DEFAULT_GEMINI_MODEL;
+
   const config = {
     engine: args.includes('--krea') || args.includes('--krea2') ? 'krea' : 'lens',
+    promptModel,
     unet: DEFAULT_KREA_UNET,
     lora: null,
     loraStrength: 0.6,
@@ -42,6 +53,8 @@ function parseCliArgs() {
     else if (arg.startsWith('--profile=')) config.profileFilter = arg.split('=')[1].toLowerCase();
     else if (arg.startsWith('--images=')) config.countPerPost = parseInt(arg.split('=')[1], 10) || 3;
     else if ((arg === '--latest' || arg === '--limit') && args[i + 1]) config.limit = parseInt(args[++i], 10);
+    else if (arg === '--model' && args[i + 1]) i++;
+    else if (arg.startsWith('--model=')) {}
     else if (arg.startsWith('--limit=')) config.limit = parseInt(arg.split('=')[1], 10);
     else if (!arg.startsWith('--') && !isNaN(parseInt(arg, 10))) config.limit = parseInt(arg, 10);
   }
@@ -217,40 +230,12 @@ async function renderPrompt(promptText, outputFilename, config) {
 }
 
 // Fallback generator if an older verse-*.md file lacks "Prompt 1:" lines
-async function generatePromptsFromPoem(poemContent, count = 3) {
-  const apiKey = process.env.GEMINI_API_KEY1 || process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("Missing GEMINI_API_KEY1 to generate fallback scene prompts.");
-
-  console.log(`   ✨ Generating ${count} visual scene prompts via gemini-3.5-flash-lite...`);
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent?key=${apiKey}`;
-
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      contents: [
-        {
-          parts: [
-            {
-              text: `Read the following satirical/editorial poem and provide a section titled '## Visual Scene Prompts' containing ${count} distinct, highly descriptive visual prompts (FLUX/Krea editorial illustration style) capturing the poem's key scenes and ironic metaphors. Format each on its own line starting with 'Prompt 1:', 'Prompt 2:', etc.\n\nPoem:\n${poemContent.slice(0, 8000)}`
-            }
-          ]
-        }
-      ],
-      generationConfig: {
-        temperature: 0.7,
-        thinkingConfig: { thinkingLevel: "minimal" }
-      }
-    })
+async function generatePromptsFromPoem(poemContent, count = 3, modelId = DEFAULT_GEMINI_MODEL) {
+  console.log(`   ✨ Generating ${count} visual scene prompts via ${modelId}...`);
+  return callGeminiText(modelId, {
+    prompt: `Read the following satirical/editorial poem and provide a section titled '## Visual Scene Prompts' containing ${count} distinct, highly descriptive visual prompts (FLUX/Krea editorial illustration style) capturing the poem's key scenes and ironic metaphors. Format each on its own line starting with 'Prompt 1:', 'Prompt 2:', etc.\n\nPoem:\n${poemContent.slice(0, 8000)}`,
+    maxOutputTokens: 2048
   });
-
-  if (!res.ok) throw new Error(`Gemini prompt generation failed: ${res.status}`);
-  const data = await res.json();
-  return (data.candidates?.[0]?.content?.parts || [])
-    .filter(p => !p.thought && typeof p.text === 'string')
-    .map(p => p.text)
-    .join('')
-    .trim();
 }
 
 async function main() {
@@ -261,7 +246,7 @@ async function main() {
   const { limit, targetFile, profileFilter, countPerPost, force, engine } = config;
   const engineLabel = engine === 'krea' ? 'Krea-2 Turbo' : 'Lens Turbo';
 
-  console.log(`🚀 Starting verse-render [Engine: ${engineLabel}]`);
+  console.log(`🚀 Starting verse-render [Engine: ${engineLabel} | Prompt Model: ${config.promptModel}]`);
 
   let mdFiles = fs.readdirSync(POSTS_DIR)
     .filter(f => f.startsWith('verse-') && f.endsWith('.md'))
@@ -301,7 +286,7 @@ async function main() {
     let promptMatches = [...body.matchAll(/Prompt\s*\d+:\s*(.*)/gi)];
     if (promptMatches.length === 0) {
       try {
-        const generatedSection = await generatePromptsFromPoem(body, countPerPost);
+        const generatedSection = await generatePromptsFromPoem(body, countPerPost, config.promptModel);
         body = `${body.trim()}\n\n---\n\n${generatedSection}\n`;
         promptMatches = [...generatedSection.matchAll(/Prompt\s*\d+:\s*(.*)/gi)];
       } catch (err) {

@@ -6,12 +6,19 @@ import { exec } from 'child_process';
 import { promisify } from 'util';
 import ogs from 'open-graph-scraper';
 import { firefox } from 'playwright';
+import {
+  DEFAULT_GEMINI_MODEL,
+  DEFAULT_GROK_MODEL,
+  resolveModelFromArgs,
+  getModelSpec,
+  callGeminiText
+} from './model-registry.js';
 
 const execAsync = promisify(exec);
 
 // --- Configuration ---
 const DEPTH = 40; // bookmarks per batch
-const DEFAULT_MODEL = "grok-4.7"; 
+const DEFAULT_MODEL = DEFAULT_GROK_MODEL; 
 const OUTPUT_DIR = './posts';
 const X_OUTPUT_DIR = './x';
 
@@ -73,22 +80,6 @@ const PROBLEMATIC_DOMAINS = [
 ];
 
 // --- Utilities ---
-
-function normalizeUrl(u) {
-  try {
-    const parsed = new URL(u
-      .replace(/^https?:\/\/[^/]+\.cdn\.ampproject\.org\/[vc]\/(s\/)?/i, 'https://')
-    .replace(/\.amp(\?.*|#.*)?$/i, '')
-    );
-    if ((parsed.hostname.includes('youtube.com') || parsed.hostname.includes('youtu.be')) && parsed.searchParams.has('v')) {
-      return `${parsed.hostname}/watch?v=${parsed.searchParams.get('v')}`;
-    }
-    let base = parsed.origin + parsed.pathname;
-    return base.replace(/\/$/, '');
-  } catch (e) {
-    return u.split('?')[0].replace(/\/$/, '');
-  }
-}
 
 function findBestMatchForUrl(url, enrichedData) {
   const videoID = getYouTubeVideoID(url);
@@ -861,114 +852,145 @@ async function extractYouTubeTranscript(url, skipTruncate = false) {
 
 // --- Versification Engine Branch ---
 
-const GEMINI_VERSIFICATION_CONFIGS = {
-  "gemini-3.5-flash-lite": {
-    temperature: 0.8,
-    thinkingConfig: { thinkingLevel: "minimal" }
-  },
-  "gemini-3.8-flash": {
-    temperature: 0.8,
-    thinkingConfig: { thinkingLevel: "low" }
-  },
-  "gemini-4-argon": {
-    thinkingConfig: { thinkingLevel: "low" }
-  }
-};
+async function fetchSubstackPostDirect(rawUrl) {
+  const cleanUrl = String(rawUrl || '')
+    .trim()
+    .replace(/^https?:\/\/[^/]+\.cdn\.ampproject\.org\/[vc]\/(s\/)?/i, 'https://')
+    .replace(/\.amp(\?.*|#.*)?$/i, '');
 
-const GEMINI_VERSE_SAFETY = [
-  { category: "HARM_CATEGORY_SEXUALLY_EXPLICIT", threshold: "BLOCK_NONE" },
-  { category: "HARM_CATEGORY_HARASSMENT", threshold: "BLOCK_NONE" },
-  { category: "HARM_CATEGORY_HATE_SPEECH", threshold: "BLOCK_NONE" },
-  { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" }
-];
+  let apiUrl = null;
+  let lookupLabel = '';
+
+  // 1. Substack Reader URL: https://substack.com/@user/p-123456 or /home/post/p-123456
+  const readerIdMatch = cleanUrl.match(
+    /^https?:\/\/(?:www\.)?substack\.com\/(?:@[^/]+|home\/post)\/p-(\d+)/i
+  );
+  if (readerIdMatch) {
+    apiUrl = `https://substack.com/api/v1/posts/by-id/${readerIdMatch[1]}`;
+    lookupLabel = `Substack API (by-id:${readerIdMatch[1]})`;
+  } else {
+    // 2. Canonical Substack or custom-domain post URL: https://<host>/p/<slug>
+    try {
+      const parsed = new URL(cleanUrl);
+      const slugMatch = parsed.pathname.match(/^\/p\/([^/?#]+)\/?$/i);
+      if (slugMatch && slugMatch[1]) {
+        const slug = slugMatch[1];
+        apiUrl = `https://${parsed.hostname}/api/v1/posts/${encodeURIComponent(slug)}`;
+        lookupLabel = `Substack API (${parsed.hostname}/p/${slug})`;
+      }
+    } catch (_) {}
+  }
+
+  if (!apiUrl) return null;
+
+  try {
+    const res = await fetch(apiUrl, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Sourceverse-Substack-Extractor',
+        'Accept': 'application/json'
+      },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!res.ok) return null;
+
+    const ct = (res.headers.get('content-type') || '').toLowerCase();
+    if (!ct.includes('json')) return null;
+
+    const data = await res.json();
+    const post = data?.post || data;
+    if (!post || typeof post !== 'object') return null;
+
+    const bodyHtml = post.body_html || '';
+    const fallbackText = post.truncated_body_text || '';
+    if (!bodyHtml && !fallbackText) return null;
+
+    let text = '';
+    if (bodyHtml) {
+      const cleanedHtml = bodyHtml
+        .replace(/<div[^>]*class="[^"]*subscription-widget[^"]*"[^>]*>[\s\S]*?<\/div>/gi, '')
+        .replace(/<button[\s\S]*?<\/button>/gi, '');
+      const { convert } = await import('html-to-text');
+      text = convert(cleanedHtml, {
+        wordwrap: false,
+        selectors: [
+          { selector: 'a', options: { ignoreHref: true } },
+          { selector: 'img', format: 'skip' }
+        ]
+      })
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    } else {
+      text = String(fallbackText).trim();
+    }
+
+    if (text.length < 60) return null;
+
+    const audience = post.audience || 'everyone';
+    const reportedWords = Number(post.wordcount) || 0;
+    const extractedWords = text.split(/\s+/).filter(Boolean).length;
+    const isPaywalled = audience === 'only_paid' || audience === 'founding';
+    const isTruncated =
+      isPaywalled &&
+      ((reportedWords > 0 && extractedWords < reportedWords * 0.65) || extractedWords < 350);
+
+    return {
+      title: String(post.title || 'Substack Post').trim(),
+      subtitle: String(post.subtitle || '').trim(),
+      text,
+      canonicalUrl: post.canonical_url || cleanUrl,
+      audience,
+      reportedWords,
+      extractedWords,
+      isPaywalled,
+      isTruncated,
+      coverImage: post.cover_image || null,
+      method: `${lookupLabel}${isTruncated ? ` [PAYWALLED PREVIEW ${extractedWords}/${reportedWords || '?'}w]` : ''}`
+    };
+  } catch (_) {
+    return null;
+  }
+}
 
 async function callGeminiVersifier(modelName, promptText) {
-  const apiKey = process.env.GEMINI_API_KEY1 || process.env.GEMINI_API_KEY;
-  if (!apiKey) throw new Error("GEMINI_API_KEY1 missing in environment.");
-
-  const modelConfig =
-    GEMINI_VERSIFICATION_CONFIGS[modelName] ||
-    GEMINI_VERSIFICATION_CONFIGS["gemini-3.5-flash-lite"];
-
-  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
-
-  const res = await fetch(endpoint, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      contents: [{ parts: [{ text: promptText }] }],
-      safetySettings: GEMINI_VERSE_SAFETY,
-      generationConfig: {
-        ...modelConfig,
-        maxOutputTokens: 8192
-      }
-    })
+  return callGeminiText(modelName || DEFAULT_GEMINI_MODEL, {
+    prompt: promptText,
+    maxOutputTokens: 8192
   });
-
-  if (!res.ok) {
-    throw new Error(`Gemini API Status ${res.status}: ${await res.text()}`);
-  }
-
-  const data = await res.json();
-  const candidate = data.candidates?.[0];
-  if (candidate?.finishReason === "SAFETY") {
-    throw new Error("Gemini blocked chunk due to core platform safety.");
-  }
-
-  // Filter out internal thought parts (for 3.8-flash and 4-argon) and join text parts
-  const textParts = (candidate?.content?.parts || [])
-    .filter(p => !p.thought && typeof p.text === "string")
-    .map(p => p.text);
-
-  return textParts.join("").trim();
 }
 
-async function runVersificationMode(url, targetModel, profileSlug = null, useCriticalLens = false) {
+async function runVersificationMode(url, targetModel, profileSlug = null, useCriticalLens = false, useSecondaryForm = false) {
   console.log(`\n🚀 Entering Versification Mode for URL: ${url}`);
   console.log(`   Target Processing Engine: ${targetModel}`);
- 
+
   if (!/^https?:\/\//i.test(url)) {
-  url = `https://${url}`;
-}
-let sharedBrowser = await firefox.launch({ headless: true });
+    url = `https://${url}`;
+  }
+  let sharedBrowser = await firefox.launch({ headless: true });
   let fullText = '';
   let title = 'Untitled Resource';
   let scrapeMethod = 'Unknown';
 
- let targetFetchUrl = url
+  let targetFetchUrl = url
     .replace(/^https?:\/\/[^/]+\.cdn\.ampproject\.org\/[vc]\/(s\/)?/i, 'https://')
     .replace(/\.amp(\?.*|#.*)?$/i, '');
 
-// Unwrap Substack Reader URLs (e.g. https://substack.com/@helenpluckrose/p-222515607)
-  const substackIdMatch = targetFetchUrl.match(
-    /^https?:\/\/(?:www\.)?substack\.com\/(?:@[^/]+|home\/post)\/p-(\d+)/i
-  );
-  if (substackIdMatch) {
-    const postId = substackIdMatch[1];
-    scrapeMethod = `Substack API (post_id: ${postId})`;
-    try {
-      console.log(`  📡 Resolving Substack post ID ${postId} via Substack API...`);
-      const subRes = await fetch(`https://substack.com/api/v1/posts/by-id/${postId}`, {
-        headers: { 'User-Agent': 'Mozilla/5.0 Sourceverse-Substack-Resolver' },
-        signal: AbortSignal.timeout(12000)
-      });
-      if (subRes.ok) {
-        const subData = await subRes.json();
-        const postObj = subData.post || subData;
-        if (postObj.canonical_url) {
-          targetFetchUrl = postObj.canonical_url;
-          console.log(`  👉 Resolved canonical Substack URL: ${targetFetchUrl}`);
-        }
-        if (postObj.title) title = postObj.title;
-        if (postObj.body_html) {
-          const { convert } = await import('html-to-text');
-          fullText = convert(postObj.body_html, { wordwrap: false }).replace(/\s+/g, ' ').trim();
-        }
+  // Direct Substack JSON API extraction (handles both substack.com/@user/p-<id> AND https://<host>/p/<slug>)
+  if (!isXUrl(targetFetchUrl) && !targetFetchUrl.includes('youtube.com') && !targetFetchUrl.includes('youtu.be')) {
+    const subPost = await fetchSubstackPostDirect(targetFetchUrl);
+    if (subPost?.text) {
+      targetFetchUrl = subPost.canonicalUrl || targetFetchUrl;
+      title = subPost.title || title;
+      fullText = subPost.text;
+      scrapeMethod = subPost.method;
+      console.log(`  📡 Extracted ${fullText.length} chars (${subPost.extractedWords}w) via ${scrapeMethod}`);
+      if (subPost.isTruncated) {
+        console.warn(
+          `  ⚠️ Paywall notice: Substack returned a truncated preview (${subPost.extractedWords}/${subPost.reportedWords || '?'} words, audience=${subPost.audience}).`
+        );
       }
-    } catch (e) {
-      console.warn(`  ⚠️ Substack ID lookup note: ${e.message}`);
     }
-  }    
+  }
 
  if (targetFetchUrl.includes('youtube.com') || targetFetchUrl.includes('youtu.be')) {
     const videoId = getYouTubeVideoID(targetFetchUrl);
@@ -1087,6 +1109,37 @@ let sharedBrowser = await firefox.launch({ headless: true });
     }
   }
 
+  const activeGenreInfo = authorProfile
+    ? (useSecondaryForm && authorProfile.verseGenreMatch?.secondaryGenreKey
+        ? {
+            genreKey: authorProfile.verseGenreMatch.secondaryGenreKey,
+            formLabel: authorProfile.verseGenreMatch.secondaryFormLabel || authorProfile.verseGenreMatch.secondaryGenreKey,
+            meterAndStanza: authorProfile.verseGenreMatch.secondaryMeterAndStanza || authorProfile.verseGenreMatch.meterAndStanza,
+            isSecondary: true
+          }
+        : {
+            genreKey: authorProfile.verseGenreMatch?.primaryGenreKey || 'TRADITIONAL_VERSE',
+            formLabel: authorProfile.verseGenreMatch?.formLabel || 'Traditional Verse',
+            meterAndStanza: authorProfile.verseGenreMatch?.meterAndStanza || '',
+            isSecondary: false
+          })
+    : null;
+
+  if (authorProfile && activeGenreInfo?.isSecondary) {
+    console.log(`   🎭 Using Secondary Form (--secondary-form): ${activeGenreInfo.genreKey} — ${activeGenreInfo.formLabel}`);
+  } else if (authorProfile?.verseGenreMatch?.secondaryGenreKey) {
+    console.log(`   ℹ️  Secondary form available via --secondary-form: ${authorProfile.verseGenreMatch.secondaryGenreKey}`);
+  }
+
+  const exemplarsBlock =
+    authorProfile && Array.isArray(authorProfile.voiceExemplars) && authorProfile.voiceExemplars.length > 0
+      ? `\n- **Verbatim Voice Exemplars (Echo this syntactic cadence & ironic register — do NOT copy topics verbatim):**\n` +
+        authorProfile.voiceExemplars
+          .slice(0, 5)
+          .map(ex => `  * "${ex.quote}" (${ex.device})`)
+          .join('\n')
+      : '';
+
   console.log(`Extracted text payload length: ${fullText.length} characters. Fracturing into stanzas...`);
   const chunks = chunkTextSmart(fullText, 20000);
   let activePoemBody = '';
@@ -1094,18 +1147,23 @@ let sharedBrowser = await firefox.launch({ headless: true });
   for (let i = 0; i < chunks.length; i++) {
     console.log(`\n[Chunk ${i + 1}/${chunks.length}] Dispatching Context Block to ${targetModel}...`);
 
-const lensDirective =
+    const lensDirective =
       authorProfile && useCriticalLens
         ? `\n- **Cross-Pollination Critical Lens (ACTIVE):** Treat the following Text Segment as external raw material observed through ${authorProfile.authorName}'s critical lens. Preserve the text's factual claims and events, but filter, judge, and reframe its premises through ${authorProfile.authorName}'s signature understatement, skepticism, and ironic detachment rather than adopting the original writer's sympathies.`
         : '';
 
-const baseInstruction = authorProfile
+    const secondaryOverrideNote =
+      activeGenreInfo?.isSecondary
+        ? `\n- **SECONDARY FORM OVERRIDE ACTIVE:** Adapt ${authorProfile.authorName}'s voice into their secondary form (${activeGenreInfo.formLabel}: ${activeGenreInfo.meterAndStanza}) rather than their primary form.`
+        : '';
+
+    const baseInstruction = authorProfile
       ? `${authorProfile.masterVersePrompt}
 
-### MANDATORY PROSODIC SPECIFICATION (${authorProfile.verseGenreMatch?.formLabel})
-- **Target Form & Meter:** ${authorProfile.verseGenreMatch?.meterAndStanza}
+### MANDATORY PROSODIC SPECIFICATION (${activeGenreInfo.formLabel})
+- **Target Form & Meter:** ${activeGenreInfo.meterAndStanza}${secondaryOverrideNote}
 - **Ironic & Rhetorical Posture:** ${authorProfile.stylisticInvariants?.ironicTemperature}
-- **Opening/Closing Cadence:** ${authorProfile.stylisticInvariants?.openingAndClosingMoves}
+- **Opening/Closing Cadence:** ${authorProfile.stylisticInvariants?.openingAndClosingMoves}${exemplarsBlock}
 - **Strict Anti-Patterns (Forbidden):** ${(authorProfile.antiPatterns || []).join('; ')}${lensDirective}
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw text poem stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
 - Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").`
@@ -1117,22 +1175,35 @@ Guidelines:
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw text poem stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
 - Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").`;
 
-let userSegment = `Text Segment:\n${chunks[i]}`;
+    let userSegment = `Text Segment (Chunk ${i + 1} of ${chunks.length}):\n${chunks[i]}`;
 
- if (i > 0) {
-   userSegment += `\n\nCRITICAL STRATEGY: This must naturally continue our long-form creation. Here are your previously written stanzas. Maintain the identical meter, structural format, rhyme rhythm, and comedic/understated tone seamlessly:\n${activePoemBody}`;
- }
+    // Multi-chunk seam control: prevent premature conclusions on early chunks and keep continuity tight on later chunks
+    if (chunks.length > 1 && i < chunks.length - 1) {
+      userSegment += `\n\nMULTI-CHUNK CONTINUATION (Chunk ${i + 1} of ${chunks.length}): More of the source essay follows in subsequent chunks. Do NOT write a concluding summary, grand moral, or final closing cadence yet—end cleanly at a stanza boundary that leaves momentum open for Chunk ${i + 2}.`;
+    }
 
- if (i === chunks.length - 1) {
-   userSegment += `\n\nFINAL STEP — VISUAL SCENE PROMPTS: After completing the final stanza of the poem, leave a blank line and add a section titled exactly "## Visual Scene Prompts" containing 3 distinct, vivid, satirical/editorial image prompts (FLUX/Lens style) illustrating key scenes or metaphors from the poem. Format each on its own line starting with "Prompt 1:", "Prompt 2:", and "Prompt 3:".`;
- }
+    if (i > 0) {
+      // Pass recent stanzas (capped at ~4,500 chars) so meter/rhyme carry seamlessly without crowding the new source chunk
+      const recentStanzas = activePoemBody.length > 4500
+        ? `[Earlier stanzas omitted]\n\n` + activePoemBody.slice(-4500)
+        : activePoemBody;
+      userSegment += `\n\nCONTINUATION CONTEXT: Continue the poem directly from the stanzas below without re-introducing the topic or repeating opening lines. Maintain identical stanza architecture, meter, rhyme discipline, and ironic register:\n${recentStanzas}`;
+    }
+
+    if (i === chunks.length - 1) {
+      if (chunks.length > 1) {
+        userSegment += `\n\nFINAL CHUNK (${chunks.length}/${chunks.length}): Bring the poem to its definitive closing cadence and resolution now.`;
+      }
+      userSegment += `\n\nFINAL STEP — VISUAL SCENE PROMPTS: After completing the final stanza of the poem, leave a blank line and add a section titled exactly "## Visual Scene Prompts" containing 3 distinct, vivid, satirical/editorial image prompts (FLUX/Krea style) illustrating key scenes or metaphors from the poem. Format each on its own line starting with "Prompt 1:", "Prompt 2:", and "Prompt 3:".`;
+    }
 
     try {
       let stanzas = '';
+      const modelSpec = getModelSpec(targetModel);
 
-      if (targetModel.startsWith('gemini-')) {
+      if (modelSpec.provider === 'gemini') {
         const fullGeminiPrompt = `${baseInstruction}\n\n${userSegment}`;
-        stanzas = await callGeminiVersifier(targetModel, fullGeminiPrompt);
+        stanzas = await callGeminiVersifier(modelSpec.id, fullGeminiPrompt);
       } else {
         let apiUrl = 'https://api.x.ai/v1/chat/completions';
         let headers = {
@@ -1144,31 +1215,29 @@ let userSegment = `Text Segment:\n${chunks[i]}`;
         // Prevent Grok from getting stuck in a 90s syllable-counting scratchpad loop:
         const grokSystemPrompt = `${baseInstruction}\n\nEXECUTION DIRECTIVE: Compose the verse directly by natural acoustic rhythm and ear. Do NOT count syllables word-by-word, audit caesura indices, or draft multiple trial versions inside your internal reasoning scratchpad.`;
 
-if (targetModel.startsWith('gemma')) {
+        if (modelSpec.provider === 'local') {
           apiUrl = 'http://localhost:8080/v1/chat/completions';
           headers = { 'Content-Type': 'application/json' };
           bodyPayload = {
-            model: targetModel === "gemma-12b"
-              ? "unsloth/gemma-4-12b-it-GGUF:UD-Q4_K_XL"
-              : "ggml-org/gemma-4-E4B-it-GGUF",
+            model: modelSpec.apiModel || modelSpec.id,
             messages: [
               { role: 'system', content: baseInstruction },
               { role: 'user', content: userSegment }
             ],
             chat_template_kwargs: { enable_thinking: false },
-            temperature: 0.65,
+            temperature: modelSpec.generationConfig?.temperature ?? 0.65,
             max_tokens: 4096
           };
         } else {
           bodyPayload = {
-            model: DEFAULT_MODEL,
+            model: modelSpec.id || DEFAULT_MODEL,
             messages: [
               { role: 'system', content: grokSystemPrompt },
               { role: 'user', content: userSegment }
             ],
-            temperature: 0.85,
+            temperature: modelSpec.generationConfig?.temperature ?? 0.85,
             max_tokens: 4096,
-            reasoning_effort: "low",
+            reasoning_effort: modelSpec.generationConfig?.reasoning_effort || "low",
           };
         }
 
@@ -1204,10 +1273,10 @@ if (targetModel.startsWith('gemma')) {
       activePoemBody += (activePoemBody ? '\n\n' : '') + stanzas;
     } catch (err) {
       console.error(`❌ Failed on chunk ${i + 1} with ${targetModel}: ${err.message}`);
-      if (!targetModel.startsWith('gemini-') && (process.env.GEMINI_API_KEY1 || process.env.GEMINI_API_KEY)) {
-        console.log(`🔄 Falling back to gemini-3.5-flash-lite for chunk ${i + 1}...`);
+      if (getModelSpec(targetModel).provider !== 'gemini' && (process.env.GEMINI_API_KEY1 || process.env.GEMINI_API_KEY)) {
+        console.log(`🔄 Falling back to ${DEFAULT_GEMINI_MODEL} for chunk ${i + 1}...`);
         try {
-          targetModel = 'gemini-3.5-flash-lite';
+          targetModel = DEFAULT_GEMINI_MODEL;
           const fallbackStanzas = await callGeminiVersifier(
             targetModel,
             `${baseInstruction}\n\n${userSegment}`
@@ -1262,8 +1331,8 @@ if (!activePoemBody.trim()) {
     ? `${authorProfile.authorName} (Verse via ${engineLabel})`
     : engineLabel;
 
-  const genreKeySlug = authorProfile?.verseGenreMatch?.primaryGenreKey
-    ? authorProfile.verseGenreMatch.primaryGenreKey.toLowerCase().replace(/_/g, '-')
+  const genreKeySlug = activeGenreInfo?.genreKey
+    ? activeGenreInfo.genreKey.toLowerCase().replace(/_/g, '-')
     : 'traditional-verse';
 
   const tagsList = [
@@ -1286,7 +1355,7 @@ const frontMatter = [
  ...(authorProfile
    ? [
        `verse_profile: ${JSON.stringify(authorProfile.authorSlug)}`,
-       `verse_genre: ${JSON.stringify(authorProfile.verseGenreMatch?.formLabel || '')}`,
+       `verse_genre: ${JSON.stringify(activeGenreInfo?.formLabel || '')}`,
        `profile_readings: ${authorProfile.readingsCount}`
      ]
    : []),
@@ -1294,7 +1363,7 @@ const frontMatter = [
 ].join('\n');
 
 const profileBanner = authorProfile
- ? `> **Prosodic Alter-Ego:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n> **Matched Form:** \`${authorProfile.verseGenreMatch?.formLabel}\` — *${authorProfile.verseGenreMatch?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\` • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
+ ? `> **Prosodic Alter-Ego:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\` • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
  : `[${JSON.stringify(targetFetchUrl)}](${JSON.stringify(targetFetchUrl)})\n\n`;
 
  
@@ -1421,25 +1490,13 @@ async function main() {
   try {
     const urlArg = process.argv.find(a => a.startsWith('--url='))?.substring(6);
     if (urlArg) {
-      // Default to fast gemini-3.5-flash-lite for --url= versification mode
+      // Default to shared registry DEFAULT_GEMINI_MODEL (gemini-4-hydrogen) for --url= versification mode
       // (Standard bookmark batch mode below still uses DEFAULT_MODEL = "grok-4.7")
-      let targetModel = "gemini-3.5-flash-lite";
-      if (process.argv.includes('--grok')) targetModel = DEFAULT_MODEL;
-      if (process.argv.includes('--12b')) targetModel = "gemma-12b";
-      if (process.argv.includes('--e4b')) targetModel = "gemma-e4b";
-      if (process.argv.includes('--3.5-lite') || process.argv.includes('--flash-lite')) {
-        targetModel = "gemini-3.5-flash-lite";
-      }
-      if (process.argv.includes('--3.8-flash') || process.argv.includes('--gemini')) {
-        targetModel = "gemini-3.8-flash";
-      }
-      if (process.argv.includes('--4-argon') || process.argv.includes('--argon')) {
-        targetModel = "gemini-4-argon";
-      }
-
+      const resolvedModel = resolveModelFromArgs(process.argv.slice(2), DEFAULT_GEMINI_MODEL);
       const profileSlug = process.argv.find(a => a.startsWith('--profile='))?.split('=')[1]?.trim() || null;
       const useCriticalLens = process.argv.includes('--lens') || process.argv.includes('--satirize');
-      await runVersificationMode(urlArg, targetModel, profileSlug, useCriticalLens);
+      const useSecondaryForm = process.argv.includes('--secondary-form') || process.argv.includes('--alt-form');
+      await runVersificationMode(urlArg, resolvedModel.id, profileSlug, useCriticalLens, useSecondaryForm);
       return;
     }
 
@@ -1505,6 +1562,18 @@ async function main() {
 
           let ogData = { ogTitle: bm.name || '(no title)', ogDescription: '', ogImage: null };
           let ogsSuccess = false;
+
+          if (!isXUrl(targetFetchUrl) && !targetFetchUrl.includes('youtube.com') && !targetFetchUrl.includes('youtu.be')) {
+            const subPost = await fetchSubstackPostDirect(targetFetchUrl);
+            if (subPost?.text) {
+              ogData.ogTitle = subPost.title || ogData.ogTitle;
+              const subExcerpt = subPost.text.length > 2500 ? subPost.text.substring(0, 2500) + '... [Truncated]' : subPost.text;
+              ogData.ogDescription = `Full Substack Text:\n${subExcerpt}`;
+              if (subPost.coverImage) ogData.ogImage = subPost.coverImage;
+              ogsSuccess = true;
+              console.log(`  Extracted Substack JSON body (~${subExcerpt.length} chars) via ${subPost.method}`);
+            }
+          }
 
           if (isXUrl(targetFetchUrl)) {
             try {
