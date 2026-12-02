@@ -1,0 +1,20 @@
+# Author Training URLs for Noah Rothman (2026-12-01)
+# Source: https://www.nationalreview.com/author/noah-rothman via RSS (https://www.nationalreview.com/author/noah-rothman/feed/) + HTML pagination (min-words: 250, public-only: true)
+# Delete or '#' comment out any unsuitable URL lines before running grow-verse-profile.js
+
+# [2026-12-01] JD Vance Adopts Democratic Rhetoric on Wealth Inequality (470w, 2945 chars, public, rss)
+https://www.nationalreview.com/corner/jd-vance-adopts-another-democratic-shibboleth-wealth-inequality
+# [2026-12-01] Support National Review: Help Keep the Far Left at Bay (743w, 4727 chars, public, rss)
+https://www.nationalreview.com/corner/we-must-keep-the-far-left-at-bay
+# [2026-11-20] Bowen Yang’s Gravest Sin (271w, 1602 chars, public, rss)
+https://www.nationalreview.com/corner/bowen-yang-s-gravest-sin
+# [2026-11-20] The High Wage of Health Care: Rising Employer Costs (435w, 2601 chars, public, html-p1)
+https://www.nationalreview.com/corner/the-high-wage-of-health-care
+# [2026-12-01] Josh Shapiro’s Abortion Record Is No Profile in Moderation (327w, 2016 chars, public, html-p1)
+https://www.nationalreview.com/corner/josh-shapiro-s-record-on-abortion-is-no-profile-in-moderation
+# [2026-11-23] Support National Review: Battle of Ideas Goes On (782w, 4681 chars, public, html-p1)
+https://www.nationalreview.com/corner/the-battle-of-ideas-goes-on
+# [2026-11-24] Trump’s Antics Aren’t Just Tiresome, They’re Pointless (366w, 2119 chars, public, html-p1)
+https://www.nationalreview.com/corner/trump-s-antics-aren-t-just-tiresome-they-re-pointless
+# [2026-11-27] Alibaba’s U.S. Blacklisting Remains in Effect (416w, 2674 chars, public, html-p1)
+https://www.nationalreview.com/corner/a-note-about-the-u-s-blacklisting-of-alibaba

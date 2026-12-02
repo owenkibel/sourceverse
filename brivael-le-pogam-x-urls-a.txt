@@ -1,0 +1,44 @@
+# X (Twitter) Long-Form Training URLs for Brivael Le Pogam (@brivael) (2026-12-02)
+# Source: https://x.com/brivael (min-words: 100, max-pages: 15, lang: en (comment others))
+# Delete or '#' comment out any unsuitable URL lines before running grow-verse-profile.js
+
+# [2026-11-09] The Order-Taker Is Dead. Long Live the Entrepreneur. (id:2119780288452575283, 862w, 5123 chars, x-article, lang:en)
+# https://x.com/brivael/status/2119780288452575283
+# [2026-11-08] La première République technologique de France (root:2119392878627569756->tail:2119396352803094814, 11128w, 66987 chars, x-thread(2), lang:fr, commented)
+# https://x.com/brivael/status/2119396352803094814
+# [2026-11-07] Pourquoi la Macronie a peur de l'IA (et pourquoi elle a raison d'avoir peur) (id:2119191811713646869, 2646w, 15779 chars, x-article, lang:fr, commented)
+# https://x.com/brivael/status/2119191811713646869
+# [2026-11-07] What I Learned Trying to Crack Creativity (id:2119176855433445609, 2288w, 13342 chars, x-article, lang:en)
+https://x.com/brivael/status/2119176855433445609
+# [2026-11-06] Why Democrats Fear AI (And Why They’re Right To) (id:2118794665885565410, 2580w, 15365 chars, x-article, lang:en)
+https://x.com/brivael/status/2118794665885565410
+# [2026-10-31] The Only War That Matters: The Collective vs. the Individual (id:2116490402555416582, 3184w, 18904 chars, x-article, lang:en)
+https://x.com/brivael/status/2116490402555416582
+# [2026-10-31] La seule guerre qui compte : le collectif contre l'individu (id:2116489654606159975, 3484w, 20591 chars, x-article, lang:fr, commented)
+# https://x.com/brivael/status/2116489654606159975
+# [2026-09-26] Un artiste qui n'utilise pas l'IA est un artiste mort (root:2103827598023238004->tail:2103841669972173179, 3385w, 19529 chars, x-thread(2), lang:fr, commented)
+# https://x.com/brivael/status/2103841669972173179
+# [2026-09-06] What Elon Understands About Risk (id:2096550491786235953, 1716w, 9473 chars, x-article, lang:en)
+https://x.com/brivael/status/2096550491786235953
+# [2026-08-26] Il faut que nous recommencions à rêver (id:2092578090341777835, 1039w, 6313 chars, x-article, lang:fr, commented)
+# https://x.com/brivael/status/2092578090341777835
+# [2026-08-15] Builders versus Takers (id:2088614155594911918, 1716w, 10294 chars, x-article, lang:en)
+https://x.com/brivael/status/2088614155594911918
+# [2026-08-05] Why SpaceXAI Wins Everything (id:2084923936261722221, 1900w, 11717 chars, x-article, lang:en)
+https://x.com/brivael/status/2084923936261722221
+# [2026-08-02] Utopie de l'occident (id:2083997374628671839, 1012w, 6284 chars, x-article, lang:fr, commented)
+# https://x.com/brivael/status/2083997374628671839
+# [2026-07-19] Ils accusent X de manipuler l'algo. Le code est public. Ils n’ont toujours pas lu. (id:2078940564792426577, 1758w, 10548 chars, x-article, lang:fr, commented)
+# https://x.com/brivael/status/2078940564792426577
+# [2026-07-18] Il y a la bonne ingérence et la mauvaise ingérence (id:2078419534436802855, 2010w, 12273 chars, x-article, lang:fr, commented)
+# https://x.com/brivael/status/2078419534436802855
+# [2026-07-16] Nobody Wants 1984 (id:2077699756806013007, 2261w, 14034 chars, x-article, lang:en)
+https://x.com/brivael/status/2077699756806013007
+# [2026-07-16] Personne ne veut 1984 (id:2077696041705464015, 2315w, 14250 chars, x-article, lang:fr, commented)
+# https://x.com/brivael/status/2077696041705464015
+# [2026-07-16] Pourquoi Elon Musk est-il détesté et diabolisé par les médias ? (id:2077677211394494722, 1964w, 11511 chars, x-article, lang:fr, commented)
+# https://x.com/brivael/status/2077677211394494722
+# [2026-07-07] The Great Great Reset (id:2074396867467645169, 1462w, 8511 chars, x-article, lang:en)
+https://x.com/brivael/status/2074396867467645169
+# [2026-06-22] Why Elon Musk Is Hated and Demonized by the Media (id:2069203589692805440, 1806w, 10217 chars, x-article, lang:en)
+https://x.com/brivael/status/2069203589692805440

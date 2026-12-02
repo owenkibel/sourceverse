@@ -13,7 +13,7 @@ Scripts are numbered as they evolve (`generate-links9.js`, `vertical_thread17_5.
 ## Pipelines Overview
 
 ```text
-  Chrome (bookmark-auto-export/)                  Author platforms (X / Substack / WP / Medium)
+  Chrome (bookmark-auto-export/)                  Author platforms (X / Substack / NY Post / News / WP / Medium)
          │  writes ~/Downloads/chrome-bookmarks.json              │
          ▼                                                        ▼
   generate-links9.js   → ./x and posts/                   fetch-*-urls.js  (bypass Bookmarks)
@@ -49,12 +49,12 @@ Recent builds of **Google Chrome Unstable (`google-chrome-dev`)** no longer leav
 
 ### Ingest (`generate-links9.js`)
 
-Takes a batch of recent bookmarks (default 40; paginate with `--batch=N`) or a single `--url=`. Drops hosts with `--ignore`. X posts try the public fx/vx JSON APIs (including X Articles and upward thread walking) before falling back to Playwright. YouTube URLs pull English VTT subtitles via `yt-dlp` and fall back to local `whisper.cpp` (`ggml-large-v3-turbo`) when captions are absent.
+Takes a batch of recent bookmarks (default 40; paginate with `--batch=N`) or a single `--url=`. Drops hosts with `--ignore`. X posts try the public fx/vx JSON APIs (including X Articles pinned to their canonical root URL and strict upward self-thread walking) before falling back to Playwright. YouTube URLs pull English VTT subtitles via `yt-dlp` and fall back to local `whisper.cpp` (`ggml-large-v3-turbo`) when captions are absent. Pass `--lang=en` (or any language code) to lock output verse, headings, and descriptions to a target language.
 
 ```bash
 bun generate-links9.js --ignore music imagine
 bun generate-links9.js --batch=1 --ignore music imagine
-bun generate-links9.js --url="[https://x.com/user/status/](https://x.com/user/status/)..." --grok
+bun generate-links9.js --url="https://x.com/user/status/..." --grok
 ```
 
 ### Grow a thread (`vertical_thread17_5.js`)
@@ -232,8 +232,8 @@ bun course_builder5.js --url="https://..." --title="Devine 101" --mode=course
 **Rewrite a neutral page in a trained voice:**
 
 ```bash
-bun voice_rewrite.js --url="[https://apnews.com/](https://apnews.com/)..." --title="Devine 101" --as=analyst
-bun voice_rewrite.js --url="[https://x.com/user/status/](https://x.com/user/status/)..." --title="Black 101" --as=craft
+bun voice_rewrite.js --url="https://apnews.com/..." --title="Devine 101" --as=analyst
+bun voice_rewrite.js --url="https://x.com/user/status/..." --title="Black 101" --as=craft
 bun voice_rewrite.js --url="https://..." --title="Humor 101" --as=humor
 ```
 
@@ -252,43 +252,68 @@ bun classify-slice.js --file=urls.txt
 
 ## 6. Experiment 2: Author-Oriented Verse Rewriting ("If a Columnist Were a Poet")
 
-A second rewriting experiment asks a different question: **if a specific columnist or essayist wrote in formal metrical verse instead of prose — preserving their understatement, cognitive posture, dry humor, and syntactic rhythm — what verse genre would they write, and how would they render an article in it?**
+A second rewriting experiment asks a different question: **if a specific columnist or essayist wrote in formal metrical verse instead of prose — preserving their understatement, cognitive posture, dry humor, and syntactic rhythm — what verse genres would they write, and how would they render an article in them?**
 
-Instead of relying on Chrome bookmarks, four platform-specific `fetch-*-urls.js` scripts pull an author's most recent public essays or long-form posts directly from their source platforms, feed them into `grow-verse-profile.js` to iteratively elaborate a reusable persona prompt under `author-profiles/`, rewrite target URLs via `generate-links9.js --profile=`, and illustrate the resulting verse posts with `verse-render.js`.
+Instead of relying on Chrome bookmarks, platform-specific and general `fetch-*-urls.js` scripts pull an author's most recent free, full-length columns directly from source outlets, feed them into `grow-verse-profile.js` to iteratively elaborate a reusable persona prompt under `author-profiles/`, rewrite target URLs via `generate-links9.js --profile=`, and illustrate the resulting verse posts with `verse-render.js`. All three downstream scripts share `model-registry.js`, defaulting Gemini calls to **`gemini-4-hydrogen`**.
 
 ### Step A: Discover Recent Author URLs (Bypassing `Bookmarks`)
 
-Each `fetch-*` script writes a commented, deduplicated `<author-slug>-urls.txt` (or `-x-urls.txt`) file you can edit before training:
+Each `fetch-*` script writes a commented, deduplicated `<author-slug>-urls.txt` (or `-x-urls.txt`) file you can review or trim with `#` before training (holding out 1 URL gives an unseen test column):
 
 | Script | Platform & Discovery Method | Key Flags |
 |---|---|---|
-| `fetch-x-urls.js` | X (Twitter) — FxTwitter v2 `/2/profile/:handle/statuses` with headless Firefox fallback; unrolls self-threads and X Articles, skips retweets/replies to others, writes thread tail URLs for clean upward unrolling | `--author="Name"`, `--min-words=150`, `--limit=10`, `--out=FILE`, `--browser`, `--overwrite` |
-| `fetch-substack-urls.js` | Substack & custom domains (e.g. `www.thefp.com`) — `/api/v1/archive` JSON API; filters multi-author publications by byline and skips paywalled (`only_paid`) and audio/podcast posts by default | `--author="Name"`, `--search="Term"`, `--any-author`, `--limit=7`, `--min-words=200`, `--include-paid`, `--include-audio`, `--probe-chars`, `--out=FILE`, `--overwrite` |
+| `fetch-author-urls.js` | General multi-site author fetcher (e.g. *National Review*, *New York Post*, magazine/WordPress author pages) — probes `<author-url>/feed/` and HTML `<link rel="alternate">` RSS/Atom feeds first, then paginates `/page/2/`… automatically if RSS is short or absent. Verifies each article's real anonymous body word count, checks JSON-LD `isAccessibleForFree` / `hasPart` paywall flags, enforces strict JSON-LD + HTML meta byline verification (blocking sidebar/recirculation links by other writers), and strips video/podcast/fundraising titles (`Watch:`, `Listen:`, `NR Webathon:`, `Support National Review:`) | `--author="Name"`, `--limit=8`, `--min-words=500`, `--include-path=a,b`, `--exclude-path=a,b`, `--allow-metered`, `--include-paid`, `--max-pages=5`, `--max-probes=N`, `--no-rss`, `--browser`, `--delay=450`, `--any-author`, `--verbose` (`-v`), `--out=FILE`, `--overwrite` |
+| `fetch-nypost-urls.js` | Dedicated *New York Post* author fetcher (WordPress, free to read, no Playwright overhead) — accepts a bare slug (`miranda-devine`), full author URL, or `--author="Name"` (auto-deriving the slug); walks paginated RSS (`/author/<slug>/feed/?paged=N`) with HTML `/page/N/` fallback, requires dated `/YYYY/MM/DD/` permalinks, and targets `.single__content` / `.entry-content` while stripping NY Post inline `See Also` / `Read Next` / newsletter / podcast boilerplate | `--author="Name"`, `--limit=8`, `--min-words=600`, `--opinion-only` (`--opinion`), `--section=a,b`, `--max-pages=4`, `--delay=350`, `--out=FILE`, `--overwrite` |
+| `fetch-substack-urls.js` | Substack & custom domains (e.g. `conradblack.substack.com`, `www.thefp.com`) — `/api/v1/archive` JSON API with `{ posts, nextCursor }` keyset pagination, automatic custom-domain apex → `www.` retry on 404, and automatic RSS `/feed` fallback; skips all gated audiences (`only_paid`, `only_subscribers`, `founding`) and audio/podcast posts by default | `--author="Name"`, `--search="Term"`, `--any-author`, `--limit=7`, `--min-words=200`, `--page-size=12` (max `25`), `--rss`, `--include-paid` (`--include-gated`), `--include-audio`, `--probe-chars`, `--out=FILE`, `--overwrite` |
+| `fetch-x-urls.js` | X (Twitter) — paginates FxTwitter v2 `/2/profile/:handle/articles` and `/2/profile/:handle/statuses` (with headless Firefox fallback); pins X Articles strictly to their canonical root status ID without merging reader replies, unrolls genuine self-threads while dropping third-party `@handle` replies, and detects post language (`detectLanguage`) so bilingual accounts can filter or pre-comment non-target languages | `--author="Name"`, `--min-words=150`, `--limit=10`, `--lang=CODE`, `--comment-other-lang`, `--posts-only` (`--no-articles`), `--max-pages=15`, `--delay=250`, `--no-replies`, `--verbose` (`-v`), `--out=FILE`, `--browser`, `--overwrite` |
 | `fetch-wp-urls.js` | WordPress sites (e.g. `joelkotkin.com`) — `/wp-json/wp/v2/posts` REST API; detects syndicated excerpts | `--author="Name"`, `--limit=10`, `--follow-syndicated`, `--overwrite` |
 | `fetch-medium-urls.js` | Medium — author RSS XML feed (`<handle>.medium.com/feed` / `medium.com/feed/@<handle>`); skips truncated Partner Program snippets by default | `--author="Name"`, `--limit=10`, `--min-words=200`, `--include-paid`, `--out=FILE`, `--overwrite` |
 
 ```bash
-bun fetch-substack-urls.js [www.thefp.com](https://www.thefp.com) --author="Nellie Bowles" --overwrite
-bun fetch-x-urls.js shellenberger --author="Michael Shellenberger" --min-words=180 --overwrite
-bun fetch-wp-urls.js [https://joelkotkin.com](https://joelkotkin.com) --author="Joel Kotkin" --follow-syndicated --overwrite
+# General news/magazine author fetcher — target National Review /corner/ with per-URL skip logging
+bun fetch-author-urls.js https://www.nationalreview.com/author/noah-rothman \
+  --author="Noah Rothman" --include-path=/corner/ \
+  --limit=8 --min-words=250 --max-probes=60 --verbose --overwrite
+
+# Dedicated New York Post fetcher (bare slug or --author auto-slug, optional --opinion-only)
+bun fetch-nypost-urls.js miranda-devine --author="Miranda Devine" --limit=8 --min-words=600 --overwrite
+bun fetch-nypost-urls.js --author="Michael Goodwin" --opinion-only --limit=8 --min-words=600 --overwrite
+
+# X fetcher — pull 10 active English X Articles/posts while pre-commenting French pieces for review
+bun fetch-x-urls.js brivael --author="Brivael Le Pogam" \
+  --lang=en --comment-other-lang --min-words=100 --limit=10 --max-pages=15 --overwrite
+
+# X fetcher — inspect non-article timeline posts/threads only
+bun fetch-x-urls.js brivael --author="Brivael Le Pogam" \
+  --posts-only --lang=en --comment-other-lang --min-words=100 --limit=10 --overwrite
+
+# Substack, WordPress, and Medium fetchers
+bun fetch-substack-urls.js conradblack --author="Conrad Black" --limit=10 --min-words=300 --overwrite
+bun fetch-wp-urls.js https://joelkotkin.com --author="Joel Kotkin" --follow-syndicated --overwrite
 bun fetch-medium-urls.js avi-loeb --author="Avi Loeb" --overwrite
 ```
 
+> **Tip (`fetch-author-urls.js` & `fetch-x-urls.js` diagnostics):** Multi-author sites often place other writers' links inside `<main>` recirculation panels. By default `fetch-author-urls.js` verifies every probed article's JSON-LD `author`/`creator` (resolving `@graph` `@id` references) and HTML `<meta name="author">` / `rel="author"` tags against `--author` (allowing middle initials) and rejects mismatches as `wrong-author` (pass `--any-author` to disable). On bilingual X accounts, `--lang=en --comment-other-lang` keeps non-English posts visible in the `.txt` file prefixed with `# ` without consuming your `--limit` quota. Add `--verbose` (`-v`) to either script to inspect per-URL skip reasons.
+
 ### Step B: Iteratively Evolve a Verse Persona (`grow-verse-profile.js`)
 
-`grow-verse-profile.js` reads each column in sequence (skipping URLs already ingested unless `--force` is passed) and refines two files in `author-profiles/`:
-- `author-profiles/<slug>.json` — structured profile storing `readingsCount`, `ingestedUrls`, `verseGenreMatch`, `stylisticInvariants`, `antiPatterns`, the self-contained `masterVersePrompt`, and `evolutionLog`.
-- `author-profiles/<slug>-prompt.md` — human-readable inspection card with the latest calibration stanza.
+`grow-verse-profile.js` reads each column in sequence (using direct Substack `/api/v1/posts/<slug>` JSON extraction when applicable, skipping already-ingested URLs unless `--force` is passed, and skipping truncated Substack paywall previews unless `--allow-paid-preview` is passed) and refines two files in `author-profiles/`:
+- `author-profiles/<slug>.json` — structured profile storing `readingsCount`, `ingestedUrls`, primary and secondary `verseGenreMatch`, `stylisticInvariants`, 3–5 verbatim prose `voiceExemplars`, `antiPatterns`, a concise (~220–360 word) `masterVersePrompt`, and `evolutionLog`.
+- `author-profiles/<slug>-prompt.md` — human-readable inspection card with the retained voice exemplars and latest calibration stanza.
 
-On each reading, the LLM separates invariant voice from one-off anecdotes, enforces elastic acoustic scansion (avoiding brittle syllable-counting loops), and matches the author to a 9-genre verse taxonomy (`HORATIAN_EPISTOLARY_COUPLETS`, `SWIFTIAN_HUDIBRASTIC_OCTOSYLLABICS`, `BYRONIC_OTTAVA_RIMA`, `AUDENESQUE_SOCIETY_QUATRAINS`, `KIPLINGESQUE_COPYBOOK_BALLAD`, `CHESTERTONIAN_PARADOX_CHANT`, `JUVENALIAN_DECLAMATORY_SATIRE`, `MARTIAL_PARKER_EPIGRAMS`, `DRY_COMMON_MEASURE_BALLAD`).
+On each reading, the LLM separates invariant voice from one-off anecdotes, enforces elastic acoustic scansion, and matches the author to a primary and secondary form from the 9-genre verse taxonomy (`HORATIAN_EPISTOLARY_COUPLETS`, `SWIFTIAN_HUDIBRASTIC_OCTOSYLLABICS`, `BYRONIC_OTTAVA_RIMA`, `AUDENESQUE_SOCIETY_QUATRAINS`, `KIPLINGESQUE_COPYBOOK_BALLAD`, `CHESTERTONIAN_PARADOX_CHANT`, `JUVENALIAN_DECLAMATORY_SATIRE`, `MARTIAL_PARKER_EPIGRAMS`, `DRY_COMMON_MEASURE_BALLAD`).
 
 ```bash
-# Train from a fetched URL list (defaults to gemini-3.8-flash)
-bun grow-verse-profile.js --author="Nellie Bowles" --urls-file=nellie-bowles-urls.txt
+# Train from a fetched URL list (defaults to gemini-4-hydrogen via model-registry.js)
+bun grow-verse-profile.js --author="Conrad Black" --urls-file=conrad-black-urls.txt
+
+# Combine free site columns and X posts into a single evolving profile
+bun grow-verse-profile.js --author="Noah Rothman" --urls-file=noah-rothman-urls.txt
+bun grow-verse-profile.js --author="Noah Rothman" --urls-file=noah-rothman-x-urls.txt
 
 # Train a single URL while nudging genre diversity away from Horatian couplets
-bun grow-verse-profile.js --author="Michael Shellenberger X" \
-  --url="[https://x.com/shellenberger/status/](https://x.com/shellenberger/status/)..." --no-horatian --grok
+bun grow-verse-profile.js --author="Miranda Devine" \
+  --url="https://nypost.com/..." --no-horatian --4-argon
 ```
 
 | Flag | What it does |
@@ -297,19 +322,27 @@ bun grow-verse-profile.js --author="Michael Shellenberger X" \
 | `--url=<url>` / `--urls-file=<file>` | Ingest a single column or iterate through a fetched URL list |
 | `--genre=<KEY>` / `--form=<KEY>` | Lock `primaryGenreKey` to a specific form from the 9-genre taxonomy |
 | `--exclude=<KEY>` / `--no-horatian` | Exclude an already-overused genre key to keep author personas distinct |
-| `--grok` / `--model=<id>` / `--3.5-lite` / `--3.8-flash` / `--4-argon` | Select profile-evolution model (default: `gemini-3.8-flash`; `--grok` uses `grok-4.7`) |
+| `--4-hydrogen` (default) / `--4-argon` / `--3.8-flash` / `--3.5-lite` / `--grok` / `--model=<id>` | Select profile-evolution model via `model-registry.js` |
+| `--allow-paid-preview` | Allow training on a truncated Substack paywall preview (skipped by default) |
 | `--force` | Re-read a URL already recorded in `ingestedUrls` |
 
 ### Step C: Rewrite Articles into Author-Profiled Verse (`generate-links9.js --url= --profile=`)
 
-Passing `--url=` with `--profile=<slug>` loads `author-profiles/<slug>.json`, extracts the full source text (supporting articles, Substack Reader `p-<id>` links, X threads/Articles, and YouTube transcripts/Whisper fallback), chunks long columns cleanly, and writes `posts/verse-<slug>-<url>-<timestamp>.md` with `rendered: false`, `status: "draft_prompts"`, a collapsed scrape-debug drawer, and 3 editorial `## Visual Scene Prompts` (`Prompt 1:`–`Prompt 3:`).
+Passing `--url=` with `--profile=<slug>` loads `author-profiles/<slug>.json` (including its `voiceExemplars`), extracts the full source text (direct Substack `/api/v1/posts/<slug>` & Reader `p-<id>` API, X Articles pinned to their canonical root URL and strict self-threads, OGS/Playwright, or YouTube transcripts/Whisper fallback), handles multi-chunk essays without premature closing cadences, and writes `posts/verse-<slug>-<url>-<timestamp>.md` with `rendered: false`, `status: "draft_prompts"`, a collapsed scrape-debug drawer, and 3 editorial `## Visual Scene Prompts` (`Prompt 1:`–`Prompt 3:`).
 
 ```bash
-# Rewrite the columnist's own article into their evolved poetic form (default: gemini-3.5-flash-lite)
-bun generate-links9.js --url="https://..." --profile=nellie-bowles
+# Rewrite a held-out article in the author's primary evolved poetic form (default: gemini-4-hydrogen)
+bun generate-links9.js --url="https://..." --profile=conrad-black
 
-# Cross-pollination: filter a different author's article through this columnist's skeptical lens
-bun generate-links9.js --url="https://..." --profile=conrad-black --lens --4-argon
+# Cross-lingual versification: transpose a French X Article strictly into English verse & scene prompts
+bun generate-links9.js --url="https://x.com/brivael/status/2103827598023238004" \
+  --profile=brivael-le-pogam --lang=en
+
+# Use the author's evolved secondary verse form on the same piece
+bun generate-links9.js --url="https://..." --profile=conrad-black --secondary-form
+
+# Cross-pollination: filter another writer's article through this columnist's skeptical lens
+bun generate-links9.js --url="https://..." --profile=miranda-devine --lens --4-argon
 
 # Use Grok 4.7 or local llama.cpp Gemma 4 instead of Gemini
 bun generate-links9.js --url="https://..." --profile=avi-loeb --grok
@@ -319,20 +352,22 @@ bun generate-links9.js --url="https://..." --profile=avi-loeb --12b
 | Flag | What it does |
 |---|---|
 | `--url=<url>` | Enter single-URL versification mode |
-| `--profile=<slug>` | Load `author-profiles/<slug>.json` and apply its `masterVersePrompt`, meter, invariants, and anti-patterns |
+| `--profile=<slug>` | Load `author-profiles/<slug>.json` and apply its `masterVersePrompt`, `voiceExemplars`, meter, invariants, and anti-patterns |
+| `--lang=<CODE>` | Hard output language lock (e.g. `--lang=en`); keeps all stanzas and `## Visual Scene Prompts` in the target language even on foreign-language sources and records `output_language` in YAML front matter |
+| `--secondary-form` (or `--alt-form`) | Switch from the profile's primary genre to its evolved `secondaryGenreKey` |
 | `--lens` (or `--satirize`) | Cross-pollination mode: preserve the source article's facts while judging and reframing its premises through the profiled author's ironic lens |
-| `--3.5-lite` / `--3.8-flash` (or `--gemini`) / `--4-argon` (or `--argon`) / `--grok` / `--12b` / `--e4b` | Choose versification engine (default: `gemini-3.5-flash-lite`; `--12b` and `--e4b` hit local `llama.cpp` at `localhost:8080`) |
+| `--4-hydrogen` (default) / `--4-argon` / `--3.8-flash` / `--3.5-lite` / `--grok` / `--12b` / `--e4b` / `--model=<id>` | Choose versification engine via `model-registry.js` (`--12b` and `--e4b` hit local `llama.cpp` at `localhost:8080`) |
 
 ### Step D: Illustrate Draft Verse Posts (`verse-render.js`)
 
-`verse-render.js` scans `posts/verse-*.md` (newest first) for unrendered drafts (`rendered: false`), renders each post's `Prompt 1:`–`Prompt 3:` scenes in ComfyUI (automatically generating 3 fallback scene prompts via `gemini-3.5-flash-lite` if an older draft lacks them), mirrors images to `site/public/images/`, injects `/chroma-drift.js`, and updates front matter to `rendered: true` / `status: "rendered"`.
+`verse-render.js` scans `posts/verse-*.md` (newest first) for unrendered drafts (`rendered: false`), renders each post's `Prompt 1:`–`Prompt 3:` scenes in ComfyUI (automatically generating 3 fallback scene prompts via `model-registry.js`, defaulting to `gemini-4-hydrogen`, if an older draft lacks them), mirrors images to `site/public/images/`, injects `/chroma-drift.js`, and updates front matter to `rendered: true` / `status: "rendered"`.
 
 ```bash
 # Render up to 3 latest unrendered verse posts with Krea-2 Turbo
 bun verse-render.js --krea --limit=3
 
 # Render a specific author profile's verse drafts with Lens Turbo (default) and 2 images per post
-bun verse-render.js --lens --profile=nellie-bowles --images=2
+bun verse-render.js --lens --profile=conrad-black --images=2
 ```
 
 | Flag | What it does |
@@ -342,6 +377,7 @@ bun verse-render.js --lens --profile=nellie-bowles --images=2
 | `--file=<filename.md>` / `--profile=<slug>` | Restrict rendering to one file or posts matching `verse-<slug>*` |
 | `--images=3` | Number of scene prompts to render per post (default: `3`) |
 | `--limit=N` / `--latest N` | Max number of posts to process in one run |
+| `--model=<id>` / `--4-argon` / `--3.8-flash` / `--3.5-lite` | Override the fallback scene-prompt model (default: `gemini-4-hydrogen`) |
 | `--force` | Re-render posts already marked `rendered: true` |
 
 ---
@@ -353,7 +389,7 @@ bun verse-render.js --lens --profile=nellie-bowles --images=2
 - Optional: Chrome unpacked extension from `bookmark-auto-export/` (for Chrome Unstable bookmark ingestion), ComfyUI (with YuE2 3B, SheetSage2, ACE-Step 1.5, Krea2/Lens/Qwen, LTX-Video, Kokoro TTS), local `llama.cpp` server (for `--12b`/`--e4b` Gemma 4 versification), local `whisper.cpp` (`ggml-large-v3-turbo`), `ffmpeg`, `fluidsynth`, `python3` + `mido`, `abc2midi`/`midi2abc`, `yt-dlp`, Playwright (Firefox)
 
 ```bash
-git clone [https://github.com/owenkibel/sourceverse.git](https://github.com/owenkibel/sourceverse.git)
+git clone https://github.com/owenkibel/sourceverse.git
 cd sourceverse
 bun install
 export XAI_API_KEY=...
@@ -371,6 +407,7 @@ The Astro blog lives in `site/`. Generated Markdown in `posts/` is what [Latent 
 | `cumulative_thread_model.json` | `generate-links` / `vertical_thread` |
 | `cumulative_course_model.json` | `course_builder` / `voice_rewrite` (read-only in rewrite) |
 | `author-profiles/<slug>.json` & `<slug>-prompt.md` | `grow-verse-profile.js` → `generate-links9.js --profile=` |
+| `model-registry.js` | Shared LLM defaults (`gemini-4-hydrogen` / `grok-4.7`) & CLI model flags across Experiment 2 |
 
 Course prompts are stored as `courses/<slug>/_prompt.md` (underscore so Astro does not glob them as posts). Published prose rewrites go to `posts/` only with `--publish`.
 
@@ -384,4 +421,6 @@ Course prompts are stored as `courses/<slug>/_prompt.md` (underscore so Astro do
 
 ## Status
 
-Active. The poetry + media pipelines (`vertical_thread` and `ballad_pipeline`) are the core product. Courses/prose rewrites and author-oriented verse rewriting are active parallel experiments feeding the same Astro publication. Script names increment as the workflows evolve.
+Active. The poetry + media pipelines (`vertical_thread` and `ballad_pipeline`) are the core product. Courses/prose rewrites and author-oriented verse rewriting are active parallel experiments feeding the same Astro publication.
+
+This project is the product of conversational coding in the Gemini and Grok web interfaces using the latest models. Script names increment as workflows evolve, and certain older script versions are kept as local backups using suffixes such as `-p`, `-pr`, etc.

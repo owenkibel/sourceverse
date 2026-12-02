@@ -158,8 +158,19 @@ function tweetText(t) {
   return stdText;
 }
 
+function tweetStatusId(t) {
+  return String(t?.id || t?.id_str || t?.rest_id || t?.tweetID || '').trim();
+}
+
 function tweetHandle(t) {
-  return String(t?.author?.screen_name || t?.user_screen_name || t?.authorName || '').toLowerCase();
+  return String(t?.author?.screen_name || t?.user_screen_name || t?.author?.handle || '').toLowerCase();
+}
+
+function buildCanonicalXUrl(t) {
+  const id = tweetStatusId(t);
+  const handle = t?.author?.screen_name || t?.user_screen_name || t?.author?.handle || '';
+  if (id && handle) return `https://x.com/${handle}/status/${id}`;
+  return null;
 }
 
 function packFxTweet(tweet, extraText = '', kind = 'x-fx') {
@@ -180,6 +191,7 @@ function packFxTweet(tweet, extraText = '', kind = 'x-fx') {
     ogTitle: art?.title ? `${art.title} — ${defaultTitle}` : defaultTitle,
     ogDescription: [text + quoteText, extraText].filter(Boolean).join('\n\n'),
     ogImage: art?.coverImage || null,
+    canonicalUrl: buildCanonicalXUrl(tweet),
     kind: art ? 'x-fx-article' : kind,
   };
 }
@@ -195,6 +207,85 @@ function getParentStatusId(t) {
     t?.in_reply_to_status_id ||
     '';
   return String(raw).trim() || null;
+}
+
+function getReplyingToHandle(t) {
+  const raw =
+    t?.replying_to ||
+    t?.replying_to_user ||
+    t?.replyingTo ||
+    t?.in_reply_to_screen_name ||
+    '';
+  if (typeof raw === 'string') return raw.replace(/^@/, '').toLowerCase().trim();
+  if (raw && typeof raw === 'object') {
+    return String(raw.screen_name || raw.handle || raw.username || '')
+      .replace(/^@/, '')
+      .toLowerCase()
+      .trim();
+  }
+  return '';
+}
+
+function getLeadingMentions(text) {
+  const mentions = [];
+  let rest = String(text || '').trimStart();
+  const re = /^@([A-Za-z0-9_]{1,15})\b\s*/;
+  while (true) {
+    const m = rest.match(re);
+    if (!m) break;
+    mentions.push(m[1].toLowerCase());
+    rest = rest.slice(m[0].length);
+  }
+  return mentions;
+}
+
+function isAddressedToOtherHandle(t, targetHandle) {
+  const target = String(targetHandle || '').toLowerCase();
+  if (!target) return false;
+
+  const replyToHandle = getReplyingToHandle(t);
+  if (replyToHandle && replyToHandle !== target) return true;
+
+  const leadingMentions = getLeadingMentions(tweetText(t));
+  if (leadingMentions.some((m) => m !== target)) return true;
+
+  return false;
+}
+
+function filterStrictSelfThreadParts(parts, targetHandle) {
+  const target = String(targetHandle || '').toLowerCase();
+  if (!Array.isArray(parts) || parts.length === 0) return [];
+
+  const root = parts[0];
+  if (target && tweetHandle(root) && tweetHandle(root) !== target) return [];
+
+  const rootId = tweetStatusId(root);
+  const kept = [root];
+  const keptIds = new Set(rootId ? [rootId] : []);
+
+  // Pin X Articles strictly to their canonical root post (never merge replies underneath)
+  if (extractFxArticle(root)) {
+    return kept;
+  }
+
+  for (let i = 1; i < parts.length; i++) {
+    const p = parts[i];
+    if (!p) continue;
+    if (target && tweetHandle(p) && tweetHandle(p) !== target) continue;
+    if (isAddressedToOtherHandle(p, target)) continue;
+
+    const parentId = getParentStatusId(p);
+    if (parentId && keptIds.size > 0 && !keptIds.has(parentId)) {
+      continue;
+    }
+
+    const pid = tweetStatusId(p);
+    if (pid && keptIds.has(pid)) continue;
+    kept.push(p);
+    if (pid) keptIds.add(pid);
+  }
+
+  return kept;
 }
 
 async function fetchSingleFxTweet(id) {
@@ -274,18 +365,34 @@ async function fetchXViaFx(url) {
     });
     if (res.ok) {
       const data = await res.json();
-      const parts = data.thread || data.tweets || [];
-      if (parts.length > 1) {
+      const parts = data.thread || data.tweets || data.statuses || [];
+      if (parts.length > 0) {
         const root = parts[0];
-        const handle = tweetHandle(root);
-        const same = parts.filter((p) => !handle || tweetHandle(p) === handle);
-        const body = same.map(tweetText).filter(Boolean).join('\n\n');
-        if (body.length > tweetText(root).length) {
-          const packed = packFxTweet(root, '', 'x-fx-thread');
-          if (packed) {
-            packed.ogDescription = body;
-            packed.threadCount = same.length;
-            return packed;
+        const rootHandle = tweetHandle(root);
+        const requestedPart = parts.find((p) => tweetStatusId(p) === id);
+        const requestedHandle = requestedPart ? tweetHandle(requestedPart) : '';
+
+        // If the root is an X Article by the same author, pin directly to the canonical root article
+        // and discard any reader replies or comment exchanges underneath it.
+        if (extractFxArticle(root) && (!requestedHandle || !rootHandle || requestedHandle === rootHandle)) {
+          const packedArticle = packFxTweet(root, '', 'x-fx-article');
+          if (packedArticle) {
+            packedArticle.threadCount = 1;
+            return packedArticle;
+          }
+        }
+
+        // Only unroll a self-thread when the requested status belongs to the root author
+        if (parts.length > 1 && (!requestedHandle || !rootHandle || requestedHandle === rootHandle)) {
+          const strictChain = filterStrictSelfThreadParts(parts, rootHandle);
+          if (strictChain.length > 1) {
+            const body = strictChain.map(tweetText).filter(Boolean).join('\n\n');
+            const packed = packFxTweet(root, '', 'x-fx-thread');
+            if (packed) {
+              packed.ogDescription = body;
+              packed.threadCount = strictChain.length;
+              return packed;
+            }
           }
         }
       }
@@ -298,9 +405,18 @@ async function fetchXViaFx(url) {
   const startTweet = await fetchSingleFxTweet(id);
   if (!startTweet) return null;
 
+  // An X Article is already its own canonical root; never walk upward or merge replies
+  if (extractFxArticle(startTweet)) {
+    const packedArticle = packFxTweet(startTweet, '', 'x-fx-article');
+    if (packedArticle) {
+      packedArticle.threadCount = 1;
+      return packedArticle;
+    }
+  }
+
   const authorHandle = tweetHandle(startTweet);
   const chain = [startTweet];
-  const seenIds = new Set([String(startTweet.id || startTweet.tweetID || id)]);
+  const seenIds = new Set([tweetStatusId(startTweet) || id]);
 
   // 3. Walk UPWARD via replyingToID / replying_to_status (deterministic tail -> root)
   let currentParentId = getParentStatusId(startTweet);
@@ -320,13 +436,25 @@ async function fetchXViaFx(url) {
 
   if (chain.length > 1) {
     const root = chain[0];
-    const body = chain.map(tweetText).filter(Boolean).join('\n\n');
-    const packed = packFxTweet(root, '', 'x-fx-thread');
-    if (packed) {
-      packed.ogDescription = body;
-      packed.threadCount = chain.length;
-      return packed;
+    if (extractFxArticle(root)) {
+      const packedArticle = packFxTweet(root, '', 'x-fx-article');
+      if (packedArticle) {
+        packedArticle.threadCount = 1;
+        return packedArticle;
+      }
     }
+
+    const strictChain = filterStrictSelfThreadParts(chain, authorHandle);
+    if (strictChain.length > 1) {
+      const body = strictChain.map(tweetText).filter(Boolean).join('\n\n');
+      const packed = packFxTweet(strictChain[0], '', 'x-fx-thread');
+      if (packed) {
+        packed.ogDescription = body;
+        packed.threadCount = strictChain.length;
+        return packed;
+      }
+    }
+    return packFxTweet(strictChain[0] || startTweet, '', 'x-fx');
   }
 
   return packFxTweet(startTweet, '', 'x-fx');
@@ -634,6 +762,20 @@ async function fetchWithPlaywright(url, browser, skipTruncate = false) {
                 const textEls = Array.from(art.querySelectorAll('[data-testid="tweetText"]'));
                 const mergedTweet = textEls.map(el => el.innerText.trim()).filter(Boolean).join('\n');
                 if (!mergedTweet) continue;
+
+                // Skip follow-up replies addressed to another @handle when unrolling threads in DOM
+                if (harvestedMap.size > 0) {
+                  const replyingBanner = Array.from(art.querySelectorAll('div'))
+                    .map(el => (el.innerText || '').trim())
+                    .find(t => /^Replying to\s+@/i.test(t) && t.length < 160);
+                  if (replyingBanner) {
+                    const replyHandles = [...replyingBanner.matchAll(/@([a-z0-9_]{1,15})/gi)]
+                      .map(m => m[1].toLowerCase());
+                    if (replyHandles.some(h => h !== targetHandle)) continue;
+                  }
+                  const leadMatch = mergedTweet.trimStart().match(/^@([a-z0-9_]{1,15})\b/i);
+                  if (leadMatch && leadMatch[1].toLowerCase() !== targetHandle) continue;
+                }
 
                 // Find the status ID link inside this tweet article
                 let statusId = null;
@@ -952,6 +1094,39 @@ async function fetchSubstackPostDirect(rawUrl) {
   }
 }
 
+const LANG_DISPLAY_NAMES = {
+  en: 'English',
+  fr: 'French',
+  es: 'Spanish',
+  de: 'German',
+  it: 'Italian',
+  pt: 'Portuguese'
+};
+
+function resolveOutputLanguage(code) {
+  if (!code) return null;
+  const clean = String(code).trim().toLowerCase();
+  if (!clean) return null;
+  return LANG_DISPLAY_NAMES[clean] || clean;
+}
+
+function buildLanguageLockBlock(code, { isBatch = false } = {}) {
+  const langName = resolveOutputLanguage(code);
+  if (!langName) return '';
+  if (isBatch) {
+    return `
+HARD OUTPUT LANGUAGE LOCK (--lang=${code}):
+- Write ALL group headings, poems, and bookmark descriptions strictly in natural, idiomatic ${langName}.
+- Even if a bookmarked article, X post, or transcript is in French or another language, summarize and versify it cleanly in ${langName} without switching languages.`;
+  }
+  return `
+HARD OUTPUT LANGUAGE LOCK (--lang=${code}):
+- Write the ENTIRE poem, stanzas, and every line of the "## Visual Scene Prompts" section strictly in natural, idiomatic ${langName}.
+- Even if the scraped source text, quotations, or headings are in French or another language, transpose all arguments, idioms, and claims cleanly into metrical ${langName} verse.
+- Do NOT code-switch or leave full clauses or stanzas in the source language (isolated proper nouns or established terms excepted).
+- Maintain strict ${langName} prosody, stress rhythm, and rhyme throughout.`;
+}
+
 async function callGeminiVersifier(modelName, promptText) {
   return callGeminiText(modelName || DEFAULT_GEMINI_MODEL, {
     prompt: promptText,
@@ -959,9 +1134,13 @@ async function callGeminiVersifier(modelName, promptText) {
   });
 }
 
-async function runVersificationMode(url, targetModel, profileSlug = null, useCriticalLens = false, useSecondaryForm = false) {
+async function runVersificationMode(url, targetModel, profileSlug = null, useCriticalLens = false, useSecondaryForm = false, outputLangCode = null) {
+  const outputLangName = resolveOutputLanguage(outputLangCode);
   console.log(`\n🚀 Entering Versification Mode for URL: ${url}`);
   console.log(`   Target Processing Engine: ${targetModel}`);
+  if (outputLangCode) {
+    console.log(`   🌐 Output Language Lock : ${outputLangName} (--lang=${outputLangCode})`);
+  }
 
   if (!/^https?:\/\//i.test(url)) {
     url = `https://${url}`;
@@ -1030,9 +1209,14 @@ async function runVersificationMode(url, targetModel, profileSlug = null, useCri
         console.log('  fx/vx Twitter API extract...');
         const fx = await fetchXViaFx(targetFetchUrl);
         if (fx?.ogDescription) {
+          if (fx.kind === 'x-fx-article' && fx.canonicalUrl && fx.canonicalUrl !== targetFetchUrl) {
+            console.log(`  📌 Pinned X Article to canonical root URL: ${fx.canonicalUrl}`);
+            targetFetchUrl = fx.canonicalUrl;
+          }
           title = fx.ogTitle || title;
           fullText = fx.ogDescription;
-          scrapeMethod = `FxTwitter API (${fx.kind}${fx.threadCount ? `, ${fx.threadCount} posts` : ''})`;
+          const countTag = fx.threadCount && fx.threadCount > 1 ? `, ${fx.threadCount} posts` : '';
+          scrapeMethod = `FxTwitter API (${fx.kind}${countTag})`;
           ogsSuccess = fx.kind === 'x-fx-thread' || fx.kind === 'x-fx-article';
           console.log(`  fx/vx got ${fullText.length} chars (${fx.kind})`);
         }
@@ -1157,6 +1341,8 @@ async function runVersificationMode(url, targetModel, profileSlug = null, useCri
         ? `\n- **SECONDARY FORM OVERRIDE ACTIVE:** Adapt ${authorProfile.authorName}'s voice into their secondary form (${activeGenreInfo.formLabel}: ${activeGenreInfo.meterAndStanza}) rather than their primary form.`
         : '';
 
+    const languageLockBlock = buildLanguageLockBlock(outputLangCode);
+
     const baseInstruction = authorProfile
       ? `${authorProfile.masterVersePrompt}
 
@@ -1166,14 +1352,14 @@ async function runVersificationMode(url, targetModel, profileSlug = null, useCri
 - **Opening/Closing Cadence:** ${authorProfile.stylisticInvariants?.openingAndClosingMoves}${exemplarsBlock}
 - **Strict Anti-Patterns (Forbidden):** ${(authorProfile.antiPatterns || []).join('; ')}${lensDirective}
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw text poem stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
-- Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").`
+- Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").${languageLockBlock}`
       : `You are an elite traditional poet. Adapt this text segment into high-quality, deeply insightful, truthful, and humorous traditional rhymed and metrical verse.
 Guidelines:
 - Arrange layout into distinct, coherent stanzas.
 - Adhere strictly to traditional rhyme schemes (e.g. AABB or ABAB) and rhythm (e.g. flawless iambic pentameter or ballad meter). Avoid loose slant rhymes.
 - Infuse the verses with intellectual depth, facts derived exactly from the text, and clever humor.
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw text poem stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
-- Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").`;
+- Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").${languageLockBlock}`;
 
     let userSegment = `Text Segment (Chunk ${i + 1} of ${chunks.length}):\n${chunks[i]}`;
 
@@ -1194,7 +1380,7 @@ Guidelines:
       if (chunks.length > 1) {
         userSegment += `\n\nFINAL CHUNK (${chunks.length}/${chunks.length}): Bring the poem to its definitive closing cadence and resolution now.`;
       }
-      userSegment += `\n\nFINAL STEP — VISUAL SCENE PROMPTS: After completing the final stanza of the poem, leave a blank line and add a section titled exactly "## Visual Scene Prompts" containing 3 distinct, vivid, satirical/editorial image prompts (FLUX/Krea style) illustrating key scenes or metaphors from the poem. Format each on its own line starting with "Prompt 1:", "Prompt 2:", and "Prompt 3:".`;
+      userSegment += `\n\nFINAL STEP — VISUAL SCENE PROMPTS: After completing the final stanza of the poem, leave a blank line and add a section titled exactly "## Visual Scene Prompts" containing 3 distinct, vivid, satirical/editorial image prompts (FLUX/Krea style) illustrating key scenes or metaphors from the poem. Format each on its own line starting with "Prompt 1:", "Prompt 2:", and "Prompt 3:".${outputLangName ? ` Write all 3 image prompts strictly in ${outputLangName}.` : ''}`;
     }
 
     try {
@@ -1359,11 +1545,13 @@ const frontMatter = [
        `profile_readings: ${authorProfile.readingsCount}`
      ]
    : []),
+ ...(outputLangCode ? [`output_language: ${JSON.stringify(outputLangCode)}`] : []),
  "---"
 ].join('\n');
 
+const langBannerPart = outputLangName ? ` • **Output Language:** \`${outputLangName}\`` : '';
 const profileBanner = authorProfile
- ? `> **Prosodic Alter-Ego:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\` • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
+ ? `> **Prosodic Alter-Ego:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\`${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
  : `[${JSON.stringify(targetFetchUrl)}](${JSON.stringify(targetFetchUrl)})\n\n`;
 
  
@@ -1382,7 +1570,7 @@ const wordCount = fullText.trim().split(/\s+/).filter(Boolean).length;
     `- **Source URL:** ${targetFetchUrl}`,
     `- **Extraction Method:** \`${scrapeMethod}\``,
     `- **Extracted Payload:** ${wordCount} words (${fullText.length} characters across ${chunks.length} context block${chunks.length === 1 ? '' : 's'})`,
-    `- **Versification Engine:** \`${engineLabel}\`${authorProfile ? ` • **Profile:** \`${authorProfile.authorSlug}\` (Reading #${authorProfile.readingsCount})` : ''}`,
+    `- **Versification Engine:** \`${engineLabel}\`${authorProfile ? ` • **Profile:** \`${authorProfile.authorSlug}\` (Reading #${authorProfile.readingsCount})` : ''}${outputLangCode ? ` • **Language Lock:** \`${outputLangName} (${outputLangCode})\`` : ''}`,
     "",
     "```text",
     safeRawText,
@@ -1488,6 +1676,9 @@ async function processGroupToFolder(groupContent, folderName, enrichedData) {
 
 async function main() {
   try {
+    const outputLangCode =
+      process.argv.find(a => a.startsWith('--lang='))?.split('=').slice(1).join('=').trim().toLowerCase() || null;
+
     const urlArg = process.argv.find(a => a.startsWith('--url='))?.substring(6);
     if (urlArg) {
       // Default to shared registry DEFAULT_GEMINI_MODEL (gemini-4-hydrogen) for --url= versification mode
@@ -1496,8 +1687,12 @@ async function main() {
       const profileSlug = process.argv.find(a => a.startsWith('--profile='))?.split('=')[1]?.trim() || null;
       const useCriticalLens = process.argv.includes('--lens') || process.argv.includes('--satirize');
       const useSecondaryForm = process.argv.includes('--secondary-form') || process.argv.includes('--alt-form');
-      await runVersificationMode(urlArg, resolvedModel.id, profileSlug, useCriticalLens, useSecondaryForm);
+      await runVersificationMode(urlArg, resolvedModel.id, profileSlug, useCriticalLens, useSecondaryForm, outputLangCode);
       return;
+    }
+
+    if (outputLangCode) {
+      console.log(`🌐 Output Language Lock : ${resolveOutputLanguage(outputLangCode)} (--lang=${outputLangCode})`);
     }
 
     const bookmarksPath = resolveBookmarksPath();
@@ -1681,7 +1876,7 @@ ${JSON.stringify(enriched, null, 2)}
 Your task is to produce a high-quality curated post using advanced grouping techniques:- Employ sophisticated thematic analysis: detect latent connections, narrative arcs, opposing viewpoints, chronological progressions, intersections with current events, and deeper conceptual clusters.- Create 5–12 meaningful, thematically coherent groups (aim to include as many bookmarks as possible; prefer more focused clusters over very broad ones while avoiding superficial or forced groupings).- Choose precise, evocative topic names.
 For each group:- Start with "## Topic Name"- Follow immediately with a classical rhymed and metrical poem (e.g., Shakespearean sonnet, Petrarchan sonnet, limerick sequence, heroic couplets, or similar form) that serves as an engaging, insightful preamble capturing the theme, context, and why it matters now. Present the entire poem in italicized Markdown by wrapping the whole poem block between * and * on their own lines (like a block). NEVER add **bold** around the ## group titles — output them exactly as plain ## Title Name.- Then list the relevant bookmarks as bullet points: - **[og_title](url)**: One sharp, engaging sentence description (hooky, informative, and additive; refine og_description or write your own if better).
 
-Any true singletons go in a final "## Miscellaneous" section with the same format.
+Any true singletons go in a final "## Miscellaneous" section with the same format.${buildLanguageLockBlock(outputLangCode, { isBatch: true })}
 Output EXACTLY the complete clean markdown body for the blog post (starting with the first ## header; no extra text, no introductions, no closing remarks, no separators).`;
 
     console.log('Calling Grok API...');
@@ -1753,7 +1948,8 @@ Output EXACTLY the complete clean markdown body for the blog post (starting with
       }
     }
 
-    const frontMatter = `---\ntitle: "Links ${timestamp}"\ndate: ${new Date().toISOString()}\nauthor: Grok\ntags:\n  - Bookmarks\n---`;
+    const batchLangLine = outputLangCode ? `\noutput_language: ${JSON.stringify(outputLangCode)}` : '';
+    const frontMatter = `---\ntitle: "Links ${timestamp}"\ndate: ${new Date().toISOString()}\nauthor: Grok${batchLangLine}\ntags:\n  - Bookmarks\n---`;
     const finalFilePath = path.join(OUTPUT_DIR, `links-${safeTimestamp.toLowerCase()}.md`);
     await fs.mkdir(OUTPUT_DIR, { recursive: true });
     await fs.writeFile(finalFilePath, frontMatter + '\n' + markdownBody + '\n');
