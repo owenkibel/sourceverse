@@ -13,6 +13,9 @@ const BUILTIN_EXCLUDED_PATH_RE =
 const BUILTIN_EXCLUDED_TITLE_RE =
   /^\s*(?:watch|listen|podcast|video|live updates?|photos?|gallery|nr webathon|support national review|support nr|donate to|sign up for)\s*[:\-–—]/i;
 
+const MEDIA_POST_TITLE_RE =
+  /^\s*(?:video|image|photo|audio)\s+post\s+from\b/i;
+
 const HARD_PAYWALL_TEXT_RE =
   /(?:this (?:article|story|post|piece) is (?:for|exclusive to) (?:paid |nrplus )?subscribers|become an nrplus member|already a(?:n)? (?:nrplus )?subscriber\?\s*(?:sign|log)\s*in|subscribe (?:now )?to (?:keep|continue) reading|create a free account to (?:keep|continue) reading|you have reached your (?:monthly )?(?:article )?limit|unlock this (?:article|story))/i;
 
@@ -48,6 +51,8 @@ let allowMetered = false;
 let noRss = false;
 let useBrowser = false;
 let anyAuthor = false;
+let keepQuery = false;
+let includeMediaPosts = false;
 let verbose = false;
 const includePaths = [];
 const excludePaths = [];
@@ -99,6 +104,10 @@ for (let i = 0; i < rawArgs.length; i++) {
     useBrowser = true;
   } else if (arg === '--any-author') {
     anyAuthor = true;
+  } else if (arg === '--keep-query') {
+    keepQuery = true;
+  } else if (arg === '--include-media' || arg === '--include-media-posts') {
+    includeMediaPosts = true;
   } else if (arg === '--verbose' || arg === '-v') {
     verbose = true;
   } else if (!arg.startsWith('-')) {
@@ -116,9 +125,19 @@ function normalizeInputUrl(input) {
   if (!/^https?:\/\//i.test(clean)) clean = `https://${clean}`;
   try {
     const parsed = new URL(clean);
-    return `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    const base = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+    return keepQuery && parsed.search ? `${base}${parsed.search}` : base;
   } catch {
     return null;
+  }
+}
+
+function isFeedUrlPath(urlStr) {
+  try {
+    const parsed = new URL(urlStr);
+    return /\/feed\/?$|(?:\.rss|\.xml)$/i.test(parsed.pathname);
+  } catch {
+    return false;
   }
 }
 
@@ -297,6 +316,9 @@ function passesUrlAndTitleHygiene(urlStr, title = '', authorPageUrl = '') {
   if (title && BUILTIN_EXCLUDED_TITLE_RE.test(title)) {
     return { ok: false, reason: 'non-article-title' };
   }
+  if (!includeMediaPosts && title && MEDIA_POST_TITLE_RE.test(title)) {
+    return { ok: false, reason: 'media-post-title' };
+  }
 
   return { ok: true, reason: '' };
 }
@@ -469,10 +491,11 @@ function findFeedLinksInHtml(html, baseOrigin) {
 
 async function discoverCandidatesViaRss(authorUrl) {
   const parsed = new URL(authorUrl);
-  const isAlreadyFeed = /\/feed\/?$|(?:\.rss|\.xml)$/i.test(parsed.pathname);
+  const baseNoQuery = `${parsed.origin}${parsed.pathname}`.replace(/\/+$/, '');
+  const isAlreadyFeed = isFeedUrlPath(authorUrl);
   const feedCandidates = isAlreadyFeed
     ? [authorUrl]
-    : [`${authorUrl}/feed/`, `${authorUrl}/feed`];
+    : [`${baseNoQuery}/feed/`, `${baseNoQuery}/feed`];
 
   const tried = new Set();
 
@@ -601,9 +624,11 @@ function extractArticleLinksFromAuthorHtml(html, authorUrl, pageNum = 1) {
 async function discoverCandidatesViaHtmlPages(authorUrl, cachedPage1Html = null) {
   const all = [];
   const seen = new Set();
+  const parsedAuthor = new URL(authorUrl);
+  const baseNoQuery = `${parsedAuthor.origin}${parsedAuthor.pathname}`.replace(/\/+$/, '');
 
   for (let p = 1; p <= maxPages; p++) {
-    const pageUrl = p === 1 ? authorUrl : `${authorUrl}/page/${p}/`;
+    const pageUrl = p === 1 ? authorUrl : `${baseNoQuery}/page/${p}/`;
     let html = p === 1 ? cachedPage1Html : null;
 
     if (!html) {
@@ -887,6 +912,9 @@ async function verifyCandidateArticle(cand, targetAuthor = '', authorUrlSlug = '
   if (BUILTIN_EXCLUDED_TITLE_RE.test(title)) {
     return { ok: false, reason: 'non-article-title', title };
   }
+  if (!includeMediaPosts && MEDIA_POST_TITLE_RE.test(title)) {
+    return { ok: false, reason: 'media-post-title', title };
+  }
 
   // Strict author-byline verification: reject sidebar/recirculation links authored by other writers
   if (!anyAuthor && (targetAuthor || authorUrlSlug)) {
@@ -968,6 +996,8 @@ Options:
   --browser             Use headless Firefox (Playwright) for discovery and article probing
   --delay=N             Polite delay in ms between article probes (default: ${DEFAULT_DELAY_MS})
   --any-author          Disable strict JSON-LD/byline author verification
+  --keep-query          Preserve query parameters on the input URL (e.g. /feed?limit=500)
+  --include-media       Keep archive media posts titled "Video/Image/Photo/Audio post from ..."
   --verbose, -v         Log every skipped URL with its exact skip reason
   --out=FILE            Custom output file (default: <author-slug>-urls.txt)
   --overwrite           Replace the output file instead of appending`);
@@ -1109,7 +1139,8 @@ Options:
   await processQueue(discovered);
 
   // If RSS feed ran out before filling --limit, automatically paginate the author's HTML archive
-  if (collected.length < limit && !htmlPagesScanned && probedCount < effectiveMaxProbes) {
+  // (skip HTML /page/2/ pagination when the input itself is a direct RSS/Atom feed URL)
+  if (collected.length < limit && !htmlPagesScanned && !isFeedUrlPath(authorUrl) && probedCount < effectiveMaxProbes) {
     console.log(
       `\n📄 RSS yielded ${collected.length}/${limit} qualifying article(s); scanning HTML author pages (up to ${maxPages}) for more...`
     );
