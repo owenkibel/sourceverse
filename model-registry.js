@@ -48,12 +48,12 @@ export const MODEL_REGISTRY = {
     }
   },
   // Future slot example — uncomment and adjust ID when adding Neon:
-  // "gemini-4-neon": {
-  //   provider: "gemini",
-  //   label: "Gemini 4 Neon",
-  //   flags: ["--4-neon", "--neon"],
-  //   generationConfig: { thinkingConfig: { thinkingLevel: "low" } }
-  // },
+  "gemini-4-neon": {
+    provider: "gemini",
+    label: "Gemini 4 Neon",
+    flags: ["--4-neon", "--neon"],
+    generationConfig: { thinkingConfig: { thinkingLevel: "low" } }
+  },
   "grok-4.7": {
     provider: "xai",
     label: "Grok 4.7",

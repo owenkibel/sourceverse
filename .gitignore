@@ -33,6 +33,7 @@ kitchen-*
 black*
 author*
 *urls.txt
+verse*
 
 # Ignore all hidden files...
 .*
