@@ -1,7 +1,7 @@
 import fs from 'fs/promises';
 import path from 'path';
 import os from 'os';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import ogs from 'open-graph-scraper';
 import { firefox } from 'playwright';
@@ -13,6 +13,7 @@ import {
 } from './model-registry.js';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 const PROFILES_DIR = path.join(process.cwd(), 'author-profiles');
 const TEMP_DIR = os.tmpdir();
@@ -25,10 +26,20 @@ const authorArg = args.find(a => a.startsWith('--author='))?.split('=').slice(1)
 const profileArg = args.find(a => a.startsWith('--profile='))?.split('=').slice(1).join('=').trim();
 const urlArg = args.find(a => a.startsWith('--url='))?.split('=').slice(1).join('=').trim();
 const urlsFileArg = args.find(a => a.startsWith('--urls-file='))?.split('=').slice(1).join('=').trim();
+const rawModeArg = args.find(a => a.startsWith('--mode='))?.split('=').slice(1).join('=').trim().toLowerCase() || '';
+const explicitMode = (rawModeArg === 'ensemble' || rawModeArg === 'panel' || args.includes('--ensemble'))
+  ? 'ensemble'
+  : (rawModeArg === 'solo' ? 'solo' : null);
+const castArg = args.find(a => a.startsWith('--cast='))?.split('=').slice(1).join('=').trim() || '';
+const explicitCast = castArg
+  ? castArg.split(',').map(s => s.trim()).filter(Boolean)
+  : [];
+const targetSpeakerArg = args.find(a => a.startsWith('--target-speaker='))?.split('=').slice(1).join('=').trim() || '';
 const allowPaidPreview = args.includes('--allow-paid-preview');
 const backfillMusic = args.includes('--backfill-music');
 const noWhisper = args.includes('--no-whisper');
 const noFollowYouTube = args.includes('--no-follow-youtube');
+const noYtContext = args.includes('--no-yt-context');
 const maxAudioSeconds = Math.max(
   30,
   parseInt(args.find(a => a.startsWith('--max-audio-sec='))?.split('=')[1] || '600', 10) || 600
@@ -162,76 +173,317 @@ function extractEmbeddedYouTubeUrl(t) {
   return null;
 }
 
+function decodeVttEntities(str) {
+  return String(str || '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&gt;/gi, '>')
+    .replace(/&lt;/gi, '<')
+    .replace(/&amp;/gi, '&')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&[a-z]+;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function trimRollingWordOverlap(prevText, nextText) {
+  if (!prevText || !nextText) return nextText;
+  const prevWords = prevText.split(/\s+/);
+  const curWords = nextText.split(/\s+/);
+  const maxOverlap = Math.min(prevWords.length, curWords.length, 12);
+  let overlap = 0;
+  for (let k = maxOverlap; k >= 2; k--) {
+    const tail = prevWords.slice(-k).join(' ').toLowerCase();
+    const head = curWords.slice(0, k).join(' ').toLowerCase();
+    if (tail === head) {
+      overlap = k;
+      break;
+    }
+  }
+  return overlap > 0 ? curWords.slice(overlap).join(' ').trim() : nextText;
+}
+
+/**
+ * Cleans YouTube WebVTT cues while preserving `>>` speaker-transition markers as
+ * structured paragraph breaks (`\n\n>> ...`) and trimming rolling 2-line caption overlaps.
+ */
 function cleanWebVttToTranscript(vttText) {
   if (!vttText || !vttText.includes('WEBVTT')) return '';
 
-  const lines = vttText.split('\n');
-  const transcriptLines = [];
+  const lines = vttText.split(/\r?\n/);
+  const turns = []; // Each entry: { hasMarker: boolean, segments: string[], text: string }
   let inCue = false;
 
+  const appendToActiveTurn = (segmentText) => {
+    if (!segmentText) return;
+    if (turns.length === 0) {
+      turns.push({ hasMarker: false, segments: [segmentText], text: segmentText });
+      return;
+    }
+    const active = turns[turns.length - 1];
+    const prevSeg = active.segments[active.segments.length - 1] || '';
+    if (prevSeg === segmentText) return;
+    if (prevSeg && segmentText.startsWith(prevSeg)) {
+      active.segments[active.segments.length - 1] = segmentText;
+      active.text = active.segments.join(' ').replace(/\s+/g, ' ').trim();
+      return;
+    }
+    if (prevSeg && prevSeg.endsWith(segmentText)) return;
+
+    const trimmed = trimRollingWordOverlap(active.text, segmentText);
+    if (!trimmed) return;
+    active.segments.push(trimmed);
+    active.text = active.segments.join(' ').replace(/\s+/g, ' ').trim();
+  };
+
+  const startOrUpdateMarkedTurn = (turnBody) => {
+    if (!turnBody) return;
+    if (turns.length > 0 && turns[turns.length - 1].hasMarker) {
+      const active = turns[turns.length - 1];
+      const prevBody = active.text;
+      // YouTube rolling captions often repeat `>> same opening words...` across consecutive cues
+      if (prevBody === turnBody) return;
+      if (turnBody.startsWith(prevBody)) {
+        active.segments = [turnBody];
+        active.text = turnBody;
+        return;
+      }
+      if (prevBody.endsWith(turnBody)) return;
+      // Also guard against a rolling cue whose first 3+ words already appear at the start of the active turn
+      const prevWords = prevBody.split(/\s+/);
+      const curWords = turnBody.split(/\s+/);
+      const prefixCheck = Math.min(prevWords.length, curWords.length, 4);
+      if (
+        prefixCheck >= 3 &&
+        prevWords.slice(0, prefixCheck).join(' ').toLowerCase() ===
+          curWords.slice(0, prefixCheck).join(' ').toLowerCase()
+      ) {
+        if (turnBody.length > prevBody.length) {
+          active.segments = [turnBody];
+          active.text = turnBody;
+        }
+        return;
+      }
+    }
+    turns.push({ hasMarker: true, segments: [turnBody], text: turnBody });
+  };
+
   for (const rawLine of lines) {
-    let line = rawLine.trim();
-    if (!line) continue;
+    const trimmedRaw = rawLine.trim();
+    if (!trimmedRaw) continue;
     if (
-      line === 'WEBVTT' ||
-      line.startsWith('Kind:') ||
-      line.startsWith('Language:') ||
-      line.startsWith('Style:') ||
-      line.startsWith('NOTE') ||
-      /^\d+$/.test(line) ||
-      line.includes('-->')
+      trimmedRaw === 'WEBVTT' ||
+      trimmedRaw.startsWith('Kind:') ||
+      trimmedRaw.startsWith('Language:') ||
+      trimmedRaw.startsWith('Style:') ||
+      trimmedRaw.startsWith('NOTE') ||
+      /^\d+$/.test(trimmedRaw) ||
+      trimmedRaw.includes('-->')
     ) {
-      inCue = line.includes('-->');
+      inCue = trimmedRaw.includes('-->');
       continue;
     }
 
-    if (inCue || transcriptLines.length > 0) {
-      line = line
-        .replace(/<[^>]*>/g, '')
-        .replace(/&nbsp;/gi, ' ')
-        .replace(/&amp;/gi, '&')
-        .replace(/&#39;/g, "'")
-        .replace(/&quot;/gi, '"')
-        .replace(/&[a-z]+;/gi, ' ')
-        .replace(/\s+/g, ' ')
-        .trim();
+    if (!inCue && turns.length === 0) continue;
 
-      if (!line) continue;
+    const decoded = decodeVttEntities(trimmedRaw);
+    if (!decoded) continue;
 
-      const prev = transcriptLines[transcriptLines.length - 1] || '';
-      if (prev === line) continue;
-      // Handle YouTube's rolling 2-line auto-captions where the new cue extends or repeats the prior line
-      if (prev && line.startsWith(prev)) {
-        transcriptLines[transcriptLines.length - 1] = line;
-        continue;
-      }
-      if (prev && prev.endsWith(line)) continue;
-
-      // Trim suffix-prefix word overlap between consecutive rolling auto-caption cues (2..12 words)
-      if (prev) {
-        const prevWords = prev.split(/\s+/);
-        const curWords = line.split(/\s+/);
-        const maxOverlap = Math.min(prevWords.length, curWords.length, 12);
-        let overlap = 0;
-        for (let k = maxOverlap; k >= 2; k--) {
-          const tail = prevWords.slice(-k).join(' ').toLowerCase();
-          const head = curWords.slice(0, k).join(' ').toLowerCase();
-          if (tail === head) {
-            overlap = k;
-            break;
-          }
-        }
-        if (overlap > 0) {
-          line = curWords.slice(overlap).join(' ').trim();
-          if (!line) continue;
+    // Split on `>>` speaker-change chevrons whether leading or mid-line
+    if (/>>+/.test(decoded)) {
+      const parts = decoded.split(/(?=>>+)/);
+      for (const rawPart of parts) {
+        const p = rawPart.trim();
+        if (!p) continue;
+        if (/^>>+/.test(p)) {
+          const body = p.replace(/^>>+\s*/, '').trim();
+          if (body) startOrUpdateMarkedTurn(body);
+        } else {
+          appendToActiveTurn(p);
         }
       }
-
-      transcriptLines.push(line);
+    } else {
+      appendToActiveTurn(decoded);
     }
   }
 
-  return transcriptLines.join(' ').replace(/\s+/g, ' ').trim();
+  const markedCount = turns.filter(t => t.hasMarker).length;
+  if (markedCount >= 2) {
+    return turns
+      .map(t => (t.hasMarker ? `>> ${t.text}` : t.text))
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+  }
+
+  return turns
+    .map(t => t.text)
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function countSpeakerTurns(text) {
+  if (!text) return 0;
+  const matches = String(text).match(/^>>\s+/gm);
+  return matches ? matches.length : 0;
+}
+
+function formatSecondsClock(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+async function fetchYouTubeVideoContext(canonicalYtUrl) {
+  if (noYtContext) return null;
+  const attempts = [
+    ['--dump-single-json', '--skip-download', '--no-playlist', '--no-warnings', canonicalYtUrl],
+    [
+      '--cookies-from-browser',
+      `chrome:${path.join(os.homedir(), '.config/google-chrome-unstable')}`,
+      '--dump-single-json',
+      '--skip-download',
+      '--no-playlist',
+      '--no-warnings',
+      canonicalYtUrl
+    ]
+  ];
+
+  for (const ytdlpArgs of attempts) {
+    try {
+      const { stdout } = await execFileAsync('yt-dlp', ytdlpArgs, {
+        timeout: 25000,
+        maxBuffer: 16 * 1024 * 1024
+      });
+      const info = JSON.parse(stdout);
+      const rawChapters = Array.isArray(info.chapters) ? info.chapters : [];
+      const chapters = rawChapters
+        .filter(c => c && c.title)
+        .slice(0, 25)
+        .map(c => ({
+          time: formatSecondsClock(c.start_time || 0),
+          title: String(c.title).replace(/\s+/g, ' ').trim()
+        }));
+
+      const rawDesc = String(info.description || '').trim();
+      // Keep informative lines (cast, guests, show notes, timestamps) and drop pure social/merch clutter
+      const descLines = rawDesc
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l && !/^(?:subscribe|follow us|merch|shop:|instagram:|tiktok:|spotify:|apple podcasts:)/i.test(l));
+      const descriptionExcerpt = descLines.join('\n').slice(0, 1400).trim();
+
+      return {
+        title: String(info.title || '').trim(),
+        channel: String(info.channel || info.uploader || '').trim(),
+        durationStr: info.duration ? formatSecondsClock(info.duration) : '',
+        chapters,
+        descriptionExcerpt
+      };
+    } catch (_) {}
+  }
+
+  return null;
+}
+
+function formatYouTubeContextHeader(ytContext, castList = []) {
+  const lines = [];
+  if (ytContext?.channel) lines.push(`Show / Channel: ${ytContext.channel}`);
+  if (ytContext?.title) lines.push(`Episode Title: ${ytContext.title}`);
+  if (ytContext?.durationStr) lines.push(`Duration: ${ytContext.durationStr}`);
+  if (Array.isArray(castList) && castList.length > 0) {
+    lines.push(`Known Cast / Participants: ${castList.join(', ')}`);
+  }
+  if (Array.isArray(ytContext?.chapters) && ytContext.chapters.length > 0) {
+    lines.push(`Episode Chapters:`);
+    for (const ch of ytContext.chapters) {
+      lines.push(`  - [${ch.time}] ${ch.title}`);
+    }
+  }
+  if (ytContext?.descriptionExcerpt) {
+    lines.push(`Episode Description Excerpt:\n${ytContext.descriptionExcerpt}`);
+  }
+  return lines.length > 0 ? lines.join('\n') : '';
+}
+
+/**
+ * Samples 3 evenly distributed windows (Opening, Middle, Closing) from long texts/transcripts
+ * so 90-120 minute podcasts capture early banter, mid-show debates, and closing verdicts
+ * within the same token budget, snapping cuts to `>> ` speaker-turn or paragraph boundaries.
+ */
+function sampleTranscriptWindows(text, maxChars = 28000) {
+  const clean = String(text || '').trim();
+  if (clean.length <= maxChars) {
+    return { sampled: clean, wasSampled: false };
+  }
+
+  const overhead = 260;
+  const winBudget = Math.max(2000, Math.floor((maxChars - overhead) / 3));
+
+  const snapStartForward = (pos, limitEnd) => {
+    if (pos <= 0) return 0;
+    const searchEnd = Math.min(limitEnd, pos + 700);
+    const slice = clean.slice(pos, searchEnd);
+    const turnBreak = slice.indexOf('\n\n>> ');
+    if (turnBreak !== -1) return pos + turnBreak + 2;
+    const paraBreak = slice.indexOf('\n\n');
+    if (paraBreak !== -1) return pos + paraBreak + 2;
+    const spaceIdx = slice.indexOf(' ');
+    return spaceIdx !== -1 ? pos + spaceIdx + 1 : pos;
+  };
+
+  const snapEndBackward = (pos, limitStart) => {
+    if (pos >= clean.length) return clean.length;
+    const searchStart = Math.max(limitStart, pos - 700);
+    const slice = clean.slice(searchStart, pos);
+    const turnBreak = slice.lastIndexOf('\n\n>> ');
+    if (turnBreak !== -1) return searchStart + turnBreak;
+    const paraBreak = slice.lastIndexOf('\n\n');
+    if (paraBreak !== -1) return searchStart + paraBreak;
+    const spaceIdx = slice.lastIndexOf(' ');
+    return spaceIdx !== -1 ? searchStart + spaceIdx : pos;
+  };
+
+  // Window 1: Opening
+  const w1Start = 0;
+  const w1End = snapEndBackward(Math.min(clean.length, winBudget), Math.floor(winBudget * 0.6));
+
+  // Window 2: Middle (centered at 50%)
+  const midCenter = Math.floor(clean.length * 0.5);
+  const rawW2Start = Math.max(w1End + 1, midCenter - Math.floor(winBudget / 2));
+  const w2Start = snapStartForward(rawW2Start, clean.length);
+  const rawW2End = Math.min(clean.length, w2Start + winBudget);
+  const w2End = snapEndBackward(rawW2End, w2Start + Math.floor(winBudget * 0.6));
+
+  // Window 3: Closing
+  const rawW3Start = Math.max(w2End + 1, clean.length - winBudget);
+  const w3Start = snapStartForward(rawW3Start, clean.length);
+  const w3End = clean.length;
+
+  const w1 = clean.slice(w1Start, w1End).trim();
+  const w2 = clean.slice(w2Start, w2End).trim();
+  const w3 = clean.slice(w3Start, w3End).trim();
+
+  const sampled = [
+    `[WINDOW 1 OF 3 — OPENING SEGMENT]`,
+    w1,
+    `[WINDOW 2 OF 3 — MIDDLE SEGMENT]`,
+    w2,
+    `[WINDOW 3 OF 3 — CLOSING SEGMENT]`,
+    w3
+  ].join('\n\n');
+
+  return { sampled, wasSampled: true };
 }
 
 async function extractYouTubeTranscript(url) {
@@ -351,40 +603,43 @@ async function fetchYouTubeTranscriptPackage(url) {
   const canonicalYtUrl = `https://www.youtube.com/watch?v=${videoId}`;
   let title = 'YouTube Speech';
 
-  // 1. Extract VTT captions first, then fall back to local Whisper if unavailable
-  let { transcript, method } = await extractYouTubeTranscript(canonicalYtUrl);
+  // 1. Fetch transcript + YouTube cast/chapter metadata in parallel
+  const [vttRes, ytContext] = await Promise.all([
+    extractYouTubeTranscript(canonicalYtUrl),
+    fetchYouTubeVideoContext(canonicalYtUrl)
+  ]);
+
+  let { transcript, method } = vttRes;
   if (!transcript) {
     console.log(`   ⚠️ No VTT subtitles found; falling back to local Whisper audio transcription...`);
     transcript = await extractAudioViaWhisper(canonicalYtUrl, maxAudioSeconds);
     if (transcript) method = `YouTube Audio -> Local Whisper (${maxAudioSeconds}s)`;
   }
 
-  // 2. Resolve video title via OGS with yt-dlp --print fallback
-  try {
-    const { result } = await ogs({ url: canonicalYtUrl, timeout: 12000 });
-    if (result?.ogTitle) title = result.ogTitle.trim();
-  } catch (_) {}
-
-  if (title === 'YouTube Speech') {
+  if (ytContext?.title) {
+    title = ytContext.title;
+  } else {
     try {
-      const { stdout } = await execAsync(
-        `yt-dlp --skip-download --no-warnings --print "%(title)s" "${canonicalYtUrl}"`,
-        { timeout: 15000 }
-      );
-      if (stdout && stdout.trim()) title = stdout.trim();
+      const { result } = await ogs({ url: canonicalYtUrl, timeout: 12000 });
+      if (result?.ogTitle) title = result.ogTitle.trim();
     } catch (_) {}
   }
 
   if (!transcript) return null;
 
   const words = transcript.split(/\s+/).filter(Boolean).length;
-  console.log(`   ✅ Extracted ${transcript.length} chars (${words}w) via ${method}.`);
+  const speakerTurnCount = countSpeakerTurns(transcript);
+  const turnTag = speakerTurnCount > 0 ? `, ${speakerTurnCount} >> speaker turns` : '';
+  const chapterTag = ytContext?.chapters?.length ? `, ${ytContext.chapters.length} chapters` : '';
+  console.log(`   ✅ Extracted ${transcript.length} chars (${words}w${turnTag}${chapterTag}) via ${method}.`);
 
   return {
     title,
     text: transcript,
     canonicalUrl: canonicalYtUrl,
     isTranscript: true,
+    speakerTurnCount,
+    ytContext,
     method
   };
 }
@@ -710,6 +965,8 @@ async function scrapeColumnText(rawUrl) {
             title: ytPkg.title || fx.title,
             text: `${fx.text}\n\n[Linked YouTube Transcript]:\n${ytPkg.text}`,
             isTranscript: true,
+            speakerTurnCount: ytPkg.speakerTurnCount || 0,
+            ytContext: ytPkg.ytContext || null,
             method: `X -> ${ytPkg.method}`
           };
         }
@@ -837,6 +1094,13 @@ const VERSE_GENRE_TAXONOMY = `
 7. JUVENALIAN_DECLAMATORY_SATIRE: High-gravity pentameter quatrains or couplets (Samuel Johnson, Juvenal) for unsparing moral and civilizational indictment where dry amusement gives way to prophetic weight.
 8. MARTIAL_PARKER_EPIGRAMS: Staccato 4-line epigrammatic quatrains (ABAB or AABB) where every fourth line lands a sudden, razor-sharp punchline (Martial, Dorothy Parker, Hilaire Belloc). Best for high-density X satirists and wit-first columnists.
 9. DRY_COMMON_MEASURE_BALLAD: Alternating 4-beat / 3-beat common measure quatrains (ABCB) for writers who tell a single news story as a deadpan folkloric parable.
+`;
+
+const ENSEMBLE_GENRE_TAXONOMY = `
+1. RESTORATION_SALON_DIALOGUE: Brisk rhymed iambic pentameter or tetrameter couplets (AABB) staged as an urbane multi-voice salon debate with bold SPEAKER cues (**NAME:**), witty interruptions, and shared-couplet repartee where one speaker sets up line A and a rival caps line B (Congreve, Dryden, Pope). Best for sharp insider roundtables and banter-driven panels like the All-In Podcast.
+2. ARISTOPHANIC_DEBATE_AGON: Structured comic debate in rhymed quatrains (ABAB or AABB) with a moderator framing the motion, competing panelists delivering contrasting theses, rapid stichomythia (1-to-2-line volleys), and an ironic closing verdict. Best for structured policy, tech, or macro-economic debates.
+3. GILBERTIAN_COMIC_ENSEMBLE: Nimble anapestic/trochaic patter stanzas (ABABCC) alternating brisk solo patter turns with a punchy recurring ensemble refrain or chorus (Gilbert & Sullivan). Best for high-energy banter, hype-vs-skepticism routines, and playful roasting.
+4. TAVERN_FLYTING_QUATRAINS: Muscular 4-beat ballad or cross-rhymed quatrains (ABAB / ABCB) where panelists trade rotating 4-line roasts, counter-bets, and deadpan punctuations. Best for irreverent, combative panels with recurring inside jokes.
 `;
 
 const ALLOWED_VOCAL_CHARACTERS = [
@@ -983,19 +1247,157 @@ async function callProfileJsonLLM(systemPrompt, userPayload, taskLabel = 'Evolvi
   }
 }
 
-async function evolveProfileWithLLM(authorName, existingProfile, columnData, sourceUrl) {
+async function evolveProfileWithLLM(authorName, existingProfile, columnData, sourceUrl, profileMode = 'solo', activeCast = []) {
   const iterationNum = (existingProfile?.readingsCount || 0) + 1;
+  const isEnsemble = profileMode === 'ensemble';
 
   let genreConstraintDirective = '';
   if (forceGenreArg) {
     genreConstraintDirective = `\nCRITICAL GENRE OVERRIDE: You MUST set "primaryGenreKey" to "${forceGenreArg}" and design the entire prosodic profile around adapting ${authorName}'s voice into ${forceGenreArg}.`;
-  } else if (excludeGenreArg) {
+  } else if (excludeGenreArg && !isEnsemble) {
     genreConstraintDirective = `\nCRITICAL GENRE DIVERSITY RULE: Do NOT select ${excludeGenreArg} (already assigned to other columnists). Choose the best matching form from the remaining genres in the taxonomy.`;
   }
 
   const musicalSpec = buildMusicalProfileSpec(authorName);
+  const { sampled: sampleText, wasSampled } = sampleTranscriptWindows(columnData.text, 28000);
+  if (wasSampled) {
+    console.log(`   📐 Applied 3-window sampling (Opening / Middle / Closing) across ${columnData.text.length} chars -> ${sampleText.length} chars.`);
+  }
 
-  const systemPrompt = `You are a master literary critic, prosodist, and prompt architect.
+  const ytContextHeader = formatYouTubeContextHeader(columnData.ytContext, activeCast);
+  const hasTurnMarkers = (columnData.speakerTurnCount || 0) > 0;
+
+  const transcriptNotice = columnData.isTranscript
+    ? `=== SPOKEN TRANSCRIPT NOTICE ===
+This sample is a spoken-word video transcript (${columnData.method || 'YouTube transcript'}). Auto-captions or ASR may flatten punctuation, omit sentence breaks, or garble proper nouns.${
+        hasTurnMarkers
+          ? ` Leading ">> " markers indicate speaker transitions detected in YouTube captions (they mark THAT the speaker changed, not who spoke — infer speaker identity from names, vocal habits, framing instincts, and the Episode Context below).`
+          : ''
+      }${
+        isEnsemble
+          ? ` Focus on capturing each recurring participant's distinct worldview, verbal tics, framing instincts, and the conversational chemistry/friction between them.`
+          : targetSpeakerArg
+          ? ` TARGET SPEAKER ISOLATION ACTIVE: Isolate ONLY ${targetSpeakerArg}'s turns and ignore interviewers, hosts, or other panelists.`
+          : ` Focus on ${authorName}'s spoken idioms, metaphors, deadpan pivots, analogies, and oral cadence; ignore ASR punctuation glitches. If brief interviewer/anchor prompts appear, isolate only ${authorName}'s own speech.`
+      }\n\n`
+    : '';
+
+  const contextSection = ytContextHeader
+    ? `=== EPISODE / VIDEO CONTEXT ===\n${ytContextHeader}\n\n`
+    : '';
+
+  let systemPrompt;
+  let userPayload;
+
+  if (isEnsemble) {
+    const castHintLine = activeCast.length > 0
+      ? `\nKNOWN ENSEMBLE CAST: ${activeCast.join(', ')}. Track these core participants (plus any recurring guest dynamic if relevant) inside "castDynamics".`
+      : `\nInfer the recurring core hosts/panelists from the Episode Context and transcript cues, and record them in "castDynamics".`;
+
+    systemPrompt = `You are a master dramatic critic, verse satirist, prosodist, and prompt architect.
+Your task is to answer a specific counterfactual question across successive episodes of an ensemble panel or roundtable:
+"If ${authorName} were staged as a formal rhymed dramatic verse dialogue or Restoration salon debate—preserving each host's distinct worldview, verbal tics, interruptions, roasting chemistry, and ideological friction—what exact ensemble verse genre would it be, and what system prompt will reliably reproduce that multi-voice chemistry?"
+
+### AVAILABLE ENSEMBLE VERSE GENRE TAXONOMY (AUTO-MATCH PANEL)
+${ENSEMBLE_GENRE_TAXONOMY}
+${genreConstraintDirective}${castHintLine}
+
+### RULES FOR ITERATIVE ENSEMBLE PROFILE GROWTH (READING #${iterationNum})
+1. **Preserve Multi-Voice Chemistry (Do NOT Average Into One Narrator):** The magic of ${authorName} lies in contrasting temperaments colliding in real time. Map each core participant's distinct role, verbal tics, framing instincts, and recurring friction pairs in "castDynamics", and capture how they bounce off one another in "chemistryArc".
+2. **Separate Invariant Dynamics from One-Off Episode Topics:** Do NOT hardcode a single week's news item or guest anecdote as mandatory. Extract *how* the moderator sets up topics, how skeptics deflate hype, how macro framers zoom out, and how disagreements resolve or escalate so the prompt works on ANY episode or external news article.
+3. **Primary + Secondary Ensemble Verse Form:** Assign a **primaryGenreKey** for full roundtable episodes and a distinct **secondaryGenreKey** for punchier or more combative segments. Explain in "whenToUseSecondary" when to invoke it.
+4. **Verbatim Multi-Speaker Voice Exemplars (4 to 6 Micro-Excerpts):** Maintain a curated bank of **4 to 6 short, strictly verbatim 1–2 sentence quotes** copied directly from the transcripts, tagged with the attributed "speaker", capturing each host's signature cadence or banter move (capped at 6 total across readings). Never invent or paraphrase quotes.
+5. **Preserve, Refine & Prevent Prompt Bloat:** Keep "masterVersePrompt" crisp (~260–400 words max). It MUST instruct downstream versifiers to format output as rhymed verse dialogue with bold speaker cues (e.g. **JASON:**, **CHAMATH:**, **FRIEDBERG:**, **SACKS:**) on their own line before each turn, keeping every individual metrical line on its own vertical line.
+6. **Elastic Acoustic Scansion:** Frame metrical rules in terms of natural stress beats, acoustic swing, and shared-couplet repartee rather than rigid integer syllable-policing.
+7. **Strict Anti-Patterns:** Define what a dramatic verse adaptation of ${authorName} must NEVER do (e.g., never flatten all hosts into one generic narrator, never invent speakers outside the cast, never drop rhyme/meter into prose script dialogue, never use archaic "doth/thee/thou").
+8. **Calibration Dialogue Sample:** Write a 6-to-10 line multi-speaker rhymed verse exchange adapting one live clash from this transcript to prove the cast voices, chemistry, and meter.
+${musicalSpec}`;
+
+    userPayload = `ENSEMBLE / SHOW: ${authorName}
+PROFILE MODE: ensemble
+READING NUMBER: #${iterationNum}
+SOURCE URL: ${sourceUrl}
+
+${
+  existingProfile
+    ? `=== EXISTING EVOLVED ENSEMBLE PROFILE (FROM ${existingProfile.readingsCount} PRIOR READINGS) ===\n${JSON.stringify(
+        {
+          castRoster: existingProfile.castRoster || activeCast,
+          castDynamics: existingProfile.castDynamics || [],
+          chemistryArc: existingProfile.chemistryArc || '',
+          verseGenreMatch: existingProfile.verseGenreMatch,
+          stylisticInvariants: existingProfile.stylisticInvariants,
+          voiceExemplars: existingProfile.voiceExemplars || [],
+          antiPatterns: existingProfile.antiPatterns,
+          masterVersePrompt: existingProfile.masterVersePrompt,
+          ...(existingProfile.musicalProfile ? { musicalProfile: existingProfile.musicalProfile } : {})
+        },
+        null,
+        2
+      )}\n`
+    : `=== INITIAL ENSEMBLE READING (NO PRIOR PROFILE YET) ===\nBuild the foundational multi-voice dramatic verse profile from scratch.`
+}
+
+${contextSection}${transcriptNotice}=== NEW EPISODE TRANSCRIPT SAMPLE (${columnData.title}) ===
+${sampleText}
+
+Return a valid JSON object matching this exact structure:
+{
+  "castRoster": ["Host 1 Full Name", "Host 2 Full Name"],
+  "castDynamics": [
+    {
+      "speaker": "Full Name",
+      "shortLabel": "UPPERCASE SHORT CUE (e.g. JASON, CHAMATH, FRIEDBERG, SACKS)",
+      "role": "Conversational role in the roundtable (e.g. Moderator/Provocateur, Macro Strategist, First-Principles Scientist, Prosecutorial Debater)",
+      "verbalTics": "Characteristic phrases, interjections, rhetorical habits, or tone",
+      "framingInstinct": "How this speaker instinctively reframes a topic or counters others",
+      "frictionPairs": "Who they most often spar with, tease, or play straight-man to"
+    }
+  ],
+  "chemistryArc": "2-3 sentences describing the recurring group rhythm: how topics open, how interruptions and roasting build, and how debates land.",
+  "verseGenreMatch": {
+    "primaryGenreKey": "One of RESTORATION_SALON_DIALOGUE | ARISTOPHANIC_DEBATE_AGON | GILBERTIAN_COMIC_ENSEMBLE | TAVERN_FLYTING_QUATRAINS",
+    "formLabel": "Human-readable name of the primary ensemble verse form",
+    "meterAndStanza": "Exact meter, beat pattern, rhyme scheme, and speaker-cue/repartee architecture",
+    "rationale": "Why this dramatic verse form fits ${authorName}'s multi-speaker chemistry",
+    "secondaryGenreKey": "A distinct taxonomy key from the ensemble taxonomy",
+    "secondaryFormLabel": "Human-readable name of the secondary ensemble form",
+    "secondaryMeterAndStanza": "Exact meter, beat pattern, and rhyme scheme for the secondary form",
+    "whenToUseSecondary": "1 sentence explaining when generate-links9.js --secondary-form should use this form"
+  },
+  "stylisticInvariants": {
+    "ironicTemperature": "How banter, roasting, deadpan skepticism, and insider irony operate across the panel",
+    "openingAndClosingMoves": "How the panel opens a topic and lands a concluding takeaway or punchline",
+    "lexicalAndSyntacticHabits": "Shared show vocabulary, Silicon Valley/markets/policy register shifts, and conversational pivots"
+  },
+  "voiceExemplars": [
+    {
+      "speaker": "Attributed Speaker Name",
+      "quote": "Exact verbatim 1-2 sentence excerpt copied from the transcript",
+      "device": "Brief label of the rhetorical/banter move shown here",
+      "sourceTitle": "Episode title this quote came from"
+    }
+  ],
+  "antiPatterns": [
+    "Explicit rule 1 of what the ensemble verse adaptation must avoid",
+    "Explicit rule 2..."
+  ],
+  "musicalProfile": {
+    "label": "Short evocative musical setting label for verse-render.js",
+    "genreTags": "Comma-separated style anchors + concrete instruments + BPM (NO vocal words)",
+    "vocalCharacter": "Bass-Baritone male vocals | Mezzo-Soprano female vocals | Lyric Tenor male vocals | Dramatic Soprano female vocals | null",
+    "meter": "4/4 | 3/4 | 6/8 | 2/4",
+    "tempoBpm": 112,
+    "refStyle": "consort-choir | aria | consort | none",
+    "earlyMusicReady": false,
+    "rationale": "1 sentence explaining why this musical setting matches ${authorName}'s ensemble energy"
+  },
+  "deltaSummary": "1-2 sentences describing what Reading #${iterationNum} added, confirmed, or refined in the ensemble profile",
+  "masterVersePrompt": "The complete, concise (~260-400 words) system prompt injected into generate-links9.js when adapting an episode or external article as a ${authorName} rhymed verse dialogue. Must specify bold SPEAKER cues, stanza/couplet architecture, each host's voice contrast, repartee mechanics, and anti-patterns.",
+  "calibrationStanza": "A 6-10 line multi-speaker rhymed verse exchange with **SPEAKER:** cues adapting one vivid clash from this transcript"
+}`;
+  } else {
+    systemPrompt = `You are a master literary critic, prosodist, and prompt architect.
 Your task is to answer a specific counterfactual question across successive readings of a columnist's prose:
 "If ${authorName} wrote in formal metrical verse instead of prose—without losing any of their understatement, cognitive posture, dry humor, or syntactic rhythm—what exact genres of verse would they write, and what system prompt will reliably reproduce that poetic voice?"
 
@@ -1014,7 +1416,7 @@ ${genreConstraintDirective}
 8. **Calibration Stanza:** Write a single 4-to-8 line sample stanza adapting one moment from the current text using your newly evolved prompt to prove the meter and tone.
 ${musicalSpec}`;
 
-  const userPayload = `AUTHOR: ${authorName}
+    userPayload = `AUTHOR: ${authorName}
 READING NUMBER: #${iterationNum}
 SOURCE URL: ${sourceUrl}
 
@@ -1035,13 +1437,8 @@ ${
     : `=== INITIAL READING (NO PRIOR PROFILE YET) ===\nBuild the foundational verse profile from scratch.`
 }
 
-${
-  columnData.isTranscript
-    ? `=== SPOKEN TRANSCRIPT NOTICE ===
-This sample is a spoken-word video transcript (${columnData.method || 'YouTube transcript'}). Auto-captions or ASR may flatten punctuation, omit sentence breaks, or garble proper nouns. Focus on ${authorName}'s spoken idioms, metaphors, deadpan pivots, analogies, and oral cadence; ignore ASR punctuation glitches. If brief interviewer/anchor prompts appear, isolate only ${authorName}'s own speech.\n\n`
-    : ''
-}=== NEW ${columnData.isTranscript ? 'SPOKEN TRANSCRIPT' : 'PROSE COLUMN'} SAMPLE (${columnData.title}) ===
-${columnData.text.slice(0, 28000)}
+${contextSection}${transcriptNotice}=== NEW ${columnData.isTranscript ? 'SPOKEN TRANSCRIPT' : 'PROSE COLUMN'} SAMPLE (${columnData.title}) ===
+${sampleText}
 
 Return a valid JSON object matching this exact structure:
 {
@@ -1085,8 +1482,13 @@ Return a valid JSON object matching this exact structure:
   "masterVersePrompt": "The complete, concise (~220-360 words) system prompt to be injected into generate-links9.js when rewriting any column by ${authorName} into verse. Must specify stanza form, acoustic meter, rhyme discipline, tone, understatement rules, and anti-patterns.",
   "calibrationStanza": "A 4-8 line verse sample adapting a thought from the current column in this exact style"
 }`;
+  }
 
-  return callProfileJsonLLM(systemPrompt, userPayload, 'Evolving verse profile');
+  return callProfileJsonLLM(
+    systemPrompt,
+    userPayload,
+    isEnsemble ? `Evolving ensemble verse profile` : `Evolving verse profile`
+  );
 }
 
 async function generateMusicalProfileForExisting(profile) {
@@ -1098,9 +1500,12 @@ Your task is to infer the ideal YuE2 / ACE-Step musical arrangement for ${author
 ${musicalSpec}`;
 
   const userPayload = `AUTHOR: ${authorName}
+PROFILE MODE: ${profile.profileMode || 'solo'}
 EXISTING EVOLVED PROFILE (Reading #${profile.readingsCount || 1}):
 ${JSON.stringify(
   {
+    ...(profile.castDynamics ? { castDynamics: profile.castDynamics } : {}),
+    ...(profile.chemistryArc ? { chemistryArc: profile.chemistryArc } : {}),
     verseGenreMatch: profile.verseGenreMatch,
     stylisticInvariants: profile.stylisticInvariants,
     voiceExemplars: profile.voiceExemplars || [],
@@ -1129,17 +1534,37 @@ Return a valid JSON object matching this exact structure:
 }
 
 function buildProfileMarkdownReport(profile) {
+  const isEnsemble = profile.profileMode === 'ensemble';
   const voiceExemplars = Array.isArray(profile.voiceExemplars) ? profile.voiceExemplars : [];
+  const maxEx = isEnsemble ? 6 : 5;
   const exemplarsMd = voiceExemplars.length > 0
-    ? `\n## Verbatim Voice Exemplars (${voiceExemplars.length}/5)\n\n` +
+    ? `\n## Verbatim Voice Exemplars (${voiceExemplars.length}/${maxEx})\n\n` +
       voiceExemplars
-        .map(ex => `- "${ex.quote}" — *${ex.device}* (${ex.sourceTitle})`)
+        .map(ex => {
+          const spk = ex.speaker ? `**${ex.speaker}:** ` : '';
+          return `- ${spk}"${ex.quote}" — *${ex.device}* (${ex.sourceTitle})`;
+        })
         .join('\n') +
       '\n'
     : '';
 
   const secondaryLine = profile.verseGenreMatch?.secondaryGenreKey
     ? `- **Secondary Verse Genre:** \`${profile.verseGenreMatch.secondaryGenreKey}\` — ${profile.verseGenreMatch.secondaryFormLabel} (*${profile.verseGenreMatch.secondaryMeterAndStanza}*) — ${profile.verseGenreMatch.whenToUseSecondary || ''}\n`
+    : '';
+
+  const castDynamics = Array.isArray(profile.castDynamics) ? profile.castDynamics : [];
+  const castSection = isEnsemble && castDynamics.length > 0
+    ? `\n## Ensemble Cast & Chemistry\n\n` +
+      (profile.chemistryArc ? `${profile.chemistryArc}\n\n` : '') +
+      `| Cue | Participant | Role | Verbal Tics & Framing | Friction Pairs |\n` +
+      `|---|---|---|---|---|\n` +
+      castDynamics
+        .map(c => {
+          const clean = (s) => String(s || '').replace(/\|/g, '/').replace(/\r?\n/g, ' ').trim();
+          return `| \`**${clean(c.shortLabel || c.speaker)}:**\` | ${clean(c.speaker)} | ${clean(c.role)} | ${clean(c.verbalTics)}; ${clean(c.framingInstinct)} | ${clean(c.frictionPairs)} |`;
+        })
+        .join('\n') +
+      '\n'
     : '';
 
   const mp = profile.musicalProfile;
@@ -1158,13 +1583,14 @@ function buildProfileMarkdownReport(profile) {
   const latestDelta = latestLog?.deltaSummary || 'Profile updated.';
   const latestStanza = profile.latestCalibrationStanza || latestLog?.calibrationStanza || '';
 
-  return `# Prosodic Persona Profile: ${profile.authorName} (Reading #${profile.readingsCount})
+  return `# ${isEnsemble ? 'Ensemble Dramatic Verse Profile' : 'Prosodic Persona Profile'}: ${profile.authorName} (Reading #${profile.readingsCount})
 
+- **Mode:** \`${profile.profileMode || 'solo'}\`${isEnsemble && profile.castRoster?.length ? ` • **Cast:** ${profile.castRoster.join(', ')}` : ''}
 - **Primary Verse Genre:** \`${profile.verseGenreMatch.primaryGenreKey}\` — ${profile.verseGenreMatch.formLabel}
 - **Meter & Stanza:** ${profile.verseGenreMatch.meterAndStanza}
 - **Rationale:** ${profile.verseGenreMatch.rationale}
 ${secondaryLine}- **Latest Refinement (Reading #${profile.readingsCount}):** ${latestDelta}
-${musicalSection}${exemplarsMd}
+${castSection}${musicalSection}${exemplarsMd}
 ## Master Versification Prompt (Injected into \`generate-links9.js\`)
 
 \`\`\`text
@@ -1184,6 +1610,12 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
   try {
     existingProfile = JSON.parse(await fs.readFile(profilePath, 'utf8'));
   } catch (_) {}
+
+  const profileMode = explicitMode || existingProfile?.profileMode || 'solo';
+  const isEnsemble = profileMode === 'ensemble';
+  const activeCast = explicitCast.length > 0
+    ? explicitCast
+    : (Array.isArray(existingProfile?.castRoster) ? existingProfile.castRoster : []);
 
   const targetKey = canonicalIngestKey(targetUrl);
   const alreadyIngested = (existingProfile?.ingestedUrls || []).some(
@@ -1212,17 +1644,21 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
     authorName,
     existingProfile,
     columnData,
-    targetUrl
+    targetUrl,
+    profileMode,
+    activeCast
   );
 
-  // Sanitize and cap verbatim voice exemplars at 5
+  // Sanitize and cap verbatim voice exemplars (6 for ensemble, 5 for solo)
+  const exemplarCap = isEnsemble ? 6 : 5;
   const rawExemplars = Array.isArray(parsed.voiceExemplars)
     ? parsed.voiceExemplars
     : (existingProfile?.voiceExemplars || []);
   const voiceExemplars = rawExemplars
     .filter(ex => ex && typeof ex.quote === 'string' && ex.quote.trim().length > 15)
-    .slice(0, 5)
+    .slice(0, exemplarCap)
     .map(ex => ({
+      ...(ex.speaker ? { speaker: String(ex.speaker).trim() } : {}),
       quote: ex.quote.trim(),
       device: String(ex.device || 'Signature cadence').trim(),
       sourceTitle: String(ex.sourceTitle || columnData.title || '').trim()
@@ -1238,6 +1674,7 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
       url: targetUrl,
       title: columnData.title,
       extractionMethod: columnData.method || 'HTML/DOM',
+      ...(columnData.speakerTurnCount ? { speakerTurnCount: columnData.speakerTurnCount } : {}),
       modelUsed,
       genreMatched: parsed.verseGenreMatch?.primaryGenreKey,
       secondaryGenreMatched: parsed.verseGenreMatch?.secondaryGenreKey || null,
@@ -1248,9 +1685,47 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
 
   const musicalProfile = sanitizeMusicalProfile(parsed.musicalProfile, existingProfile?.musicalProfile);
 
+  // Sanitize ensemble fields if in ensemble mode
+  let ensembleBlock = {};
+  if (isEnsemble) {
+    const rawDynamics = Array.isArray(parsed.castDynamics)
+      ? parsed.castDynamics
+      : (existingProfile?.castDynamics || []);
+    const castDynamics = rawDynamics
+      .filter(c => c && (c.speaker || c.shortLabel))
+      .slice(0, 8)
+      .map(c => ({
+        speaker: String(c.speaker || c.shortLabel).trim(),
+        shortLabel: String(c.shortLabel || c.speaker).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
+        role: String(c.role || '').trim(),
+        verbalTics: String(c.verbalTics || '').trim(),
+        framingInstinct: String(c.framingInstinct || '').trim(),
+        frictionPairs: String(c.frictionPairs || '').trim()
+      }));
+
+    const parsedRoster = Array.isArray(parsed.castRoster)
+      ? parsed.castRoster.map(s => String(s || '').trim()).filter(Boolean)
+      : [];
+    const castRoster = [...new Set([
+      ...activeCast,
+      ...parsedRoster,
+      ...castDynamics.map(c => c.speaker)
+    ])];
+
+    ensembleBlock = {
+      profileMode: 'ensemble',
+      castRoster,
+      castDynamics,
+      chemistryArc: String(parsed.chemistryArc || existingProfile?.chemistryArc || '').trim()
+    };
+  } else {
+    ensembleBlock = { profileMode: 'solo' };
+  }
+
   const updatedProfile = {
     authorName,
     authorSlug,
+    ...ensembleBlock,
     readingsCount,
     lastUpdated: new Date().toISOString(),
     lastModelUsed: modelUsed,
@@ -1270,12 +1745,15 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
   await fs.writeFile(promptMdPath, buildProfileMarkdownReport(updatedProfile), 'utf8');
 
   console.log(`\n======================================================================`);
-  console.log(`✅ [${authorName}] Profile evolved to Reading #${readingsCount} [${modelUsed}]`);
+  console.log(`✅ [${authorName}] ${isEnsemble ? 'Ensemble' : 'Solo'} profile evolved to Reading #${readingsCount} [${modelUsed}]`);
   console.log(`   🎭 Primary Genre   : ${parsed.verseGenreMatch.primaryGenreKey} (${parsed.verseGenreMatch.formLabel})`);
   if (parsed.verseGenreMatch?.secondaryGenreKey) {
     console.log(`   🎭 Secondary Genre : ${parsed.verseGenreMatch.secondaryGenreKey} (${parsed.verseGenreMatch.secondaryFormLabel})`);
   }
   console.log(`   📏 Meter Spec      : ${parsed.verseGenreMatch.meterAndStanza}`);
+  if (isEnsemble && updatedProfile.castDynamics?.length) {
+    console.log(`   🎙️  Ensemble Cast   : ${updatedProfile.castDynamics.map(c => `${c.shortLabel} (${c.role})`).join(' | ')}`);
+  }
   if (musicalProfile) {
     console.log(
       `   🎵 Musical Profile : ${musicalProfile.label} | ${musicalProfile.meter} @ ${musicalProfile.tempoBpm}bpm | refStyle=${musicalProfile.refStyle} | earlyMusic=${musicalProfile.earlyMusicReady}`
@@ -1285,7 +1763,7 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
   console.log(`   🔄 Refinement      : ${parsed.deltaSummary}`);
   console.log(`   📄 Saved JSON      : ${profilePath}`);
   console.log(`----------------------------------------------------------------------`);
-  console.log(`📜 Calibration Stanza:\n\n${parsed.calibrationStanza}`);
+  console.log(`📜 Calibration ${isEnsemble ? 'Dialogue' : 'Stanza'}:\n\n${parsed.calibrationStanza}`);
   console.log(`======================================================================\n`);
 }
 
@@ -1367,10 +1845,10 @@ async function main() {
 
   if (!authorArg || (!urlArg && !urlsFileArg)) {
     console.log(`Usage:
-  Single URL     : bun grow-verse-profile.js --author="Black 101" --url="https://..."
-  Batch File     : bun grow-verse-profile.js --author="Black 101" --urls-file=black101-urls.txt
+  Solo Author    : bun grow-verse-profile.js --author="John Kennedy" --urls-file=john-kennedy-yt-urls.txt
+  Ensemble Panel : bun grow-verse-profile.js --author="All-In Podcast" --mode=ensemble --cast="Jason Calacanis,Chamath Palihapitiya,David Friedberg,David Sacks" --urls-file=all-in-yt-urls.txt
   Backfill Music : bun grow-verse-profile.js --backfill-music [--author="John Kennedy" | --profile=john-kennedy] [--force]
-  Options        : --4-hydrogen (default) | --4-argon | --3.8-flash | --3.5-lite | --grok | --model=<id> | --genre=<KEY> | --no-horatian | --allow-paid-preview | --no-whisper | --max-audio-sec=600 | --no-follow-youtube | --force`);
+  Options        : --mode=solo|ensemble | --cast="A,B,C" | --target-speaker="Name" | --4-hydrogen (default) | --4-argon | --3.8-flash | --3.5-lite | --grok | --model=<id> | --genre=<KEY> | --no-horatian | --allow-paid-preview | --no-whisper | --max-audio-sec=600 | --no-follow-youtube | --no-yt-context | --force`);
     process.exit(1);
   }
 

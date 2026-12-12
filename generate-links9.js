@@ -2,7 +2,7 @@ import fs from 'fs/promises';
 import { existsSync } from 'fs';
 import path from 'path';
 import os from 'os';
-import { exec } from 'child_process';
+import { exec, execFile } from 'child_process';
 import { promisify } from 'util';
 import ogs from 'open-graph-scraper';
 import { firefox } from 'playwright';
@@ -15,6 +15,7 @@ import {
 } from './model-registry.js';
 
 const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 // --- Configuration ---
 const DEPTH = 40; // bookmarks per batch
@@ -947,49 +948,314 @@ async function extractYouTubeTranscript(url, skipTruncate = false) {
   }
 
   if (!transcript || !transcript.includes('WEBVTT')) {
-    return { transcript: '', cacheReused: false };
+    return { transcript: '', cacheReused: false, speakerTurnCount: 0 };
   }
 
-  const lines = transcript.split('\n');
-  const transcriptLines = [];
-  let inCue = false;
-
-  for (let rawLine of lines) {
-    let line = rawLine.trim();
-    if (!line) continue;
-    if (
-      line === 'WEBVTT' ||
-      line.startsWith('Kind:') ||
-      line.startsWith('Language:') ||
-      line.startsWith('Style:') ||
-      line.startsWith('NOTE') ||
-      line.includes('-->')
-    ) {
-      inCue = line.includes('-->');
-      continue;
-    }
-    if (inCue || transcriptLines.length > 0) {
-      line = line
-        .replace(/<[^>]*>/g, '')
-        .replace(/&nbsp;/gi, ' ')
-        .replace(/&amp;/gi, '&')
-        .replace(/&#39;/g, "'")
-        .replace(/&quot;/gi, '"')
-        .replace(/&[a-z]+;/gi, ' ')
-        .trim();
-      if (line && transcriptLines[transcriptLines.length - 1] !== line) {
-        transcriptLines.push(line);
-      }
-    }
-  }
-
-  let cleanTranscript = transcriptLines.join(' ').replace(/\s+/g, ' ').trim();
+  let cleanTranscript = cleanWebVttToTranscript(transcript);
+  const speakerTurnCount = countSpeakerTurns(cleanTranscript);
 
   if (!skipTruncate && cleanTranscript.length > TRANSCRIPT_MAX_CHARS) {
     cleanTranscript =
       cleanTranscript.substring(0, TRANSCRIPT_MAX_CHARS) + '\n\n[Transcript truncated]';
   }
-  return { transcript: cleanTranscript, cacheReused };
+  return { transcript: cleanTranscript, cacheReused, speakerTurnCount };
+}
+
+function decodeVttEntities(str) {
+  return String(str || '')
+    .replace(/<[^>]*>/g, '')
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&gt;/gi, '>')
+    .replace(/&lt;/gi, '<')
+    .replace(/&amp;/gi, '&')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCharCode(Number(dec)))
+    .replace(/&#x([0-9a-f]+);/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+    .replace(/&[a-z]+;/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function trimRollingWordOverlap(prevText, nextText) {
+  if (!prevText || !nextText) return nextText;
+  const prevWords = prevText.split(/\s+/);
+  const curWords = nextText.split(/\s+/);
+  const maxOverlap = Math.min(prevWords.length, curWords.length, 12);
+  let overlap = 0;
+  for (let k = maxOverlap; k >= 2; k--) {
+    const tail = prevWords.slice(-k).join(' ').toLowerCase();
+    const head = curWords.slice(0, k).join(' ').toLowerCase();
+    if (tail === head) {
+      overlap = k;
+      break;
+    }
+  }
+  return overlap > 0 ? curWords.slice(overlap).join(' ').trim() : nextText;
+}
+
+/**
+ * Cleans YouTube WebVTT cues while preserving `>>` speaker-transition markers as
+ * structured paragraph breaks (`\n\n>> ...`) and trimming rolling 2-line caption overlaps.
+ */
+function cleanWebVttToTranscript(vttText) {
+  if (!vttText || !vttText.includes('WEBVTT')) return '';
+
+  const lines = vttText.split(/\r?\n/);
+  const turns = [];
+  let inCue = false;
+
+  const appendToActiveTurn = (segmentText) => {
+    if (!segmentText) return;
+    if (turns.length === 0) {
+      turns.push({ hasMarker: false, segments: [segmentText], text: segmentText });
+      return;
+    }
+    const active = turns[turns.length - 1];
+    const prevSeg = active.segments[active.segments.length - 1] || '';
+    if (prevSeg === segmentText) return;
+    if (prevSeg && segmentText.startsWith(prevSeg)) {
+      active.segments[active.segments.length - 1] = segmentText;
+      active.text = active.segments.join(' ').replace(/\s+/g, ' ').trim();
+      return;
+    }
+    if (prevSeg && prevSeg.endsWith(segmentText)) return;
+
+    const trimmed = trimRollingWordOverlap(active.text, segmentText);
+    if (!trimmed) return;
+    active.segments.push(trimmed);
+    active.text = active.segments.join(' ').replace(/\s+/g, ' ').trim();
+  };
+
+  const startOrUpdateMarkedTurn = (turnBody) => {
+    if (!turnBody) return;
+    if (turns.length > 0 && turns[turns.length - 1].hasMarker) {
+      const active = turns[turns.length - 1];
+      const prevBody = active.text;
+      if (prevBody === turnBody) return;
+      if (turnBody.startsWith(prevBody)) {
+        active.segments = [turnBody];
+        active.text = turnBody;
+        return;
+      }
+      if (prevBody.endsWith(turnBody)) return;
+      const prevWords = prevBody.split(/\s+/);
+      const curWords = turnBody.split(/\s+/);
+      const prefixCheck = Math.min(prevWords.length, curWords.length, 4);
+      if (
+        prefixCheck >= 3 &&
+        prevWords.slice(0, prefixCheck).join(' ').toLowerCase() ===
+          curWords.slice(0, prefixCheck).join(' ').toLowerCase()
+      ) {
+        if (turnBody.length > prevBody.length) {
+          active.segments = [turnBody];
+          active.text = turnBody;
+        }
+        return;
+      }
+    }
+    turns.push({ hasMarker: true, segments: [turnBody], text: turnBody });
+  };
+
+  for (const rawLine of lines) {
+    const trimmedRaw = rawLine.trim();
+    if (!trimmedRaw) continue;
+    if (
+      trimmedRaw === 'WEBVTT' ||
+      trimmedRaw.startsWith('Kind:') ||
+      trimmedRaw.startsWith('Language:') ||
+      trimmedRaw.startsWith('Style:') ||
+      trimmedRaw.startsWith('NOTE') ||
+      /^\d+$/.test(trimmedRaw) ||
+      trimmedRaw.includes('-->')
+    ) {
+      inCue = trimmedRaw.includes('-->');
+      continue;
+    }
+
+    if (!inCue && turns.length === 0) continue;
+
+    const decoded = decodeVttEntities(trimmedRaw);
+    if (!decoded) continue;
+
+    if (/>>+/.test(decoded)) {
+      const parts = decoded.split(/(?=>>+)/);
+      for (const rawPart of parts) {
+        const p = rawPart.trim();
+        if (!p) continue;
+        if (/^>>+/.test(p)) {
+          const body = p.replace(/^>>+\s*/, '').trim();
+          if (body) startOrUpdateMarkedTurn(body);
+        } else {
+          appendToActiveTurn(p);
+        }
+      }
+    } else {
+      appendToActiveTurn(decoded);
+    }
+  }
+
+  const markedCount = turns.filter(t => t.hasMarker).length;
+  if (markedCount >= 2) {
+    return turns
+      .map(t => (t.hasMarker ? `>> ${t.text}` : t.text))
+      .filter(Boolean)
+      .join('\n\n')
+      .trim();
+  }
+
+  return turns
+    .map(t => t.text)
+    .filter(Boolean)
+    .join(' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function countSpeakerTurns(text) {
+  if (!text) return 0;
+  const matches = String(text).match(/^>>\s+/gm);
+  return matches ? matches.length : 0;
+}
+
+function formatSecondsClock(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const rem = s % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+  }
+  return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+async function fetchYouTubeVideoContext(canonicalYtUrl) {
+  if (process.argv.includes('--no-yt-context')) return null;
+  const attempts = [
+    ['--dump-single-json', '--skip-download', '--no-playlist', '--no-warnings', canonicalYtUrl],
+    [
+      '--cookies-from-browser',
+      `chrome:${path.join(os.homedir(), '.config/google-chrome-unstable')}`,
+      '--dump-single-json',
+      '--skip-download',
+      '--no-playlist',
+      '--no-warnings',
+      canonicalYtUrl
+    ]
+  ];
+
+  for (const ytdlpArgs of attempts) {
+    try {
+      const { stdout } = await execFileAsync('yt-dlp', ytdlpArgs, {
+        timeout: 25000,
+        maxBuffer: 16 * 1024 * 1024
+      });
+      const info = JSON.parse(stdout);
+      const rawChapters = Array.isArray(info.chapters) ? info.chapters : [];
+      const chapters = rawChapters
+        .filter(c => c && c.title)
+        .slice(0, 25)
+        .map(c => ({
+          time: formatSecondsClock(c.start_time || 0),
+          title: String(c.title).replace(/\s+/g, ' ').trim()
+        }));
+
+      const rawDesc = String(info.description || '').trim();
+      const descLines = rawDesc
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l && !/^(?:subscribe|follow us|merch|shop:|instagram:|tiktok:|spotify:|apple podcasts:)/i.test(l));
+      const descriptionExcerpt = descLines.join('\n').slice(0, 1400).trim();
+
+      return {
+        title: String(info.title || '').trim(),
+        channel: String(info.channel || info.uploader || '').trim(),
+        durationStr: info.duration ? formatSecondsClock(info.duration) : '',
+        chapters,
+        descriptionExcerpt
+      };
+    } catch (_) {}
+  }
+
+  return null;
+}
+
+function formatYouTubeContextHeader(ytContext, castList = []) {
+  const lines = [];
+  if (ytContext?.channel) lines.push(`Show / Channel: ${ytContext.channel}`);
+  if (ytContext?.title) lines.push(`Episode Title: ${ytContext.title}`);
+  if (ytContext?.durationStr) lines.push(`Duration: ${ytContext.durationStr}`);
+  if (Array.isArray(castList) && castList.length > 0) {
+    lines.push(`Known Cast / Participants: ${castList.join(', ')}`);
+  }
+  if (Array.isArray(ytContext?.chapters) && ytContext.chapters.length > 0) {
+    lines.push(`Episode Chapters:`);
+    for (const ch of ytContext.chapters) {
+      lines.push(`  - [${ch.time}] ${ch.title}`);
+    }
+  }
+  if (ytContext?.descriptionExcerpt) {
+    lines.push(`Episode Description Excerpt:\n${ytContext.descriptionExcerpt}`);
+  }
+  return lines.length > 0 ? lines.join('\n') : '';
+}
+
+function sampleTranscriptWindows(text, maxChars = 28000) {
+  const clean = String(text || '').trim();
+  if (clean.length <= maxChars) {
+    return { sampled: clean, wasSampled: false };
+  }
+
+  const overhead = 260;
+  const winBudget = Math.max(2000, Math.floor((maxChars - overhead) / 3));
+
+  const snapStartForward = (pos, limitEnd) => {
+    if (pos <= 0) return 0;
+    const searchEnd = Math.min(limitEnd, pos + 700);
+    const slice = clean.slice(pos, searchEnd);
+    const turnBreak = slice.indexOf('\n\n>> ');
+    if (turnBreak !== -1) return pos + turnBreak + 2;
+    const paraBreak = slice.indexOf('\n\n');
+    if (paraBreak !== -1) return pos + paraBreak + 2;
+    const spaceIdx = slice.indexOf(' ');
+    return spaceIdx !== -1 ? pos + spaceIdx + 1 : pos;
+  };
+
+  const snapEndBackward = (pos, limitStart) => {
+    if (pos >= clean.length) return clean.length;
+    const searchStart = Math.max(limitStart, pos - 700);
+    const slice = clean.slice(searchStart, pos);
+    const turnBreak = slice.lastIndexOf('\n\n>> ');
+    if (turnBreak !== -1) return searchStart + turnBreak;
+    const paraBreak = slice.lastIndexOf('\n\n');
+    if (paraBreak !== -1) return searchStart + paraBreak;
+    const spaceIdx = slice.lastIndexOf(' ');
+    return spaceIdx !== -1 ? searchStart + spaceIdx : pos;
+  };
+
+  const w1Start = 0;
+  const w1End = snapEndBackward(Math.min(clean.length, winBudget), Math.floor(winBudget * 0.6));
+
+  const midCenter = Math.floor(clean.length * 0.5);
+  const rawW2Start = Math.max(w1End + 1, midCenter - Math.floor(winBudget / 2));
+  const w2Start = snapStartForward(rawW2Start, clean.length);
+  const rawW2End = Math.min(clean.length, w2Start + winBudget);
+  const w2End = snapEndBackward(rawW2End, w2Start + Math.floor(winBudget * 0.6));
+
+  const rawW3Start = Math.max(w2End + 1, clean.length - winBudget);
+  const w3Start = snapStartForward(rawW3Start, clean.length);
+  const w3End = clean.length;
+
+  const sampled = [
+    `[WINDOW 1 OF 3 — OPENING SEGMENT]`,
+    clean.slice(w1Start, w1End).trim(),
+    `[WINDOW 2 OF 3 — MIDDLE SEGMENT]`,
+    clean.slice(w2Start, w2End).trim(),
+    `[WINDOW 3 OF 3 — CLOSING SEGMENT]`,
+    clean.slice(w3Start, w3End).trim()
+  ].join('\n\n');
+
+  return { sampled, wasSampled: true };
 }
 
 // --- Versification Engine Branch ---
@@ -1134,12 +1400,29 @@ async function callGeminiVersifier(modelName, promptText) {
   });
 }
 
-async function runVersificationMode(url, targetModel, profileSlug = null, useCriticalLens = false, useSecondaryForm = false, outputLangCode = null) {
+async function runVersificationMode(
+  url,
+  targetModel,
+  profileSlug = null,
+  useCriticalLens = false,
+  useSecondaryForm = false,
+  outputLangCode = null,
+  options = {}
+) {
+  const {
+    forceEnsemble = false,
+    explicitCast = [],
+    sampleWindows = false,
+    maxSampleChars = 28000
+  } = options;
   const outputLangName = resolveOutputLanguage(outputLangCode);
   console.log(`\n🚀 Entering Versification Mode for URL: ${url}`);
   console.log(`   Target Processing Engine: ${targetModel}`);
   if (outputLangCode) {
     console.log(`   🌐 Output Language Lock : ${outputLangName} (--lang=${outputLangCode})`);
+  }
+  if (forceEnsemble) {
+    console.log(`   🎙️  Mode Override       : ensemble (--mode=ensemble)`);
   }
 
   if (!/^https?:\/\//i.test(url)) {
@@ -1149,6 +1432,8 @@ async function runVersificationMode(url, targetModel, profileSlug = null, useCri
   let fullText = '';
   let title = 'Untitled Resource';
   let scrapeMethod = 'Unknown';
+  let ytContext = null;
+  let speakerTurnCount = 0;
 
   let targetFetchUrl = url
     .replace(/^https?:\/\/[^/]+\.cdn\.ampproject\.org\/[vc]\/(s\/)?/i, 'https://')
@@ -1175,30 +1460,31 @@ async function runVersificationMode(url, targetModel, profileSlug = null, useCri
     const videoId = getYouTubeVideoID(targetFetchUrl);
     if (videoId) targetFetchUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
-    const transcriptResult = await extractYouTubeTranscript(targetFetchUrl, true);
+    const [transcriptResult, fetchedYtContext] = await Promise.all([
+      extractYouTubeTranscript(targetFetchUrl, true),
+      fetchYouTubeVideoContext(targetFetchUrl)
+    ]);
     fullText = transcriptResult.transcript;
+    speakerTurnCount = transcriptResult.speakerTurnCount || 0;
+    ytContext = fetchedYtContext;
 
     if (!fullText) {
       console.log(`  ⚠️ No VTT subtitles found; falling back to local Whisper audio transcription...`);
       fullText = await extractAndAnalyzeAudio(targetFetchUrl, 600);
     }
 
+    const turnTag = speakerTurnCount > 0 ? `, ${speakerTurnCount} >> turns` : '';
+    const chapTag = ytContext?.chapters?.length ? `, ${ytContext.chapters.length} chapters` : '';
     scrapeMethod = fullText.includes('[Local Whisper Transcript]')
       ? 'YouTube Audio -> Local Whisper'
-      : 'YouTube VTT Subtitles (yt-dlp)';
+      : `YouTube VTT Subtitles (yt-dlp${turnTag}${chapTag})`;
 
-    try {
-      const { result } = await ogs({ url: targetFetchUrl, timeout: 12000 });
-      if (result?.ogTitle) title = result.ogTitle;
-    } catch (e) {}
-
-    if (title === 'Untitled Resource') {
+    if (ytContext?.title) {
+      title = ytContext.title;
+    } else {
       try {
-        const { stdout } = await execAsync(
-          `yt-dlp --skip-download --no-warnings --print "%(title)s" "${targetFetchUrl}"`,
-          { timeout: 15000 }
-        );
-        if (stdout && stdout.trim()) title = stdout.trim();
+        const { result } = await ogs({ url: targetFetchUrl, timeout: 12000 });
+        if (result?.ogTitle) title = result.ogTitle;
       } catch (e) {}
     }
   } else {
@@ -1315,17 +1601,55 @@ async function runVersificationMode(url, targetModel, profileSlug = null, useCri
     console.log(`   ℹ️  Secondary form available via --secondary-form: ${authorProfile.verseGenreMatch.secondaryGenreKey}`);
   }
 
+  const isEnsembleMode = Boolean(forceEnsemble || authorProfile?.profileMode === 'ensemble');
+  const activeCastRoster = explicitCast.length > 0
+    ? explicitCast
+    : (Array.isArray(authorProfile?.castRoster) ? authorProfile.castRoster : []);
+
+  if (isEnsembleMode) {
+    console.log(`   🎭 Ensemble Dialogue Mode ACTIVE${activeCastRoster.length ? ` (Cast: ${activeCastRoster.join(', ')})` : ''}`);
+  }
+
   const exemplarsBlock =
     authorProfile && Array.isArray(authorProfile.voiceExemplars) && authorProfile.voiceExemplars.length > 0
       ? `\n- **Verbatim Voice Exemplars (Echo this syntactic cadence & ironic register — do NOT copy topics verbatim):**\n` +
         authorProfile.voiceExemplars
-          .slice(0, 5)
-          .map(ex => `  * "${ex.quote}" (${ex.device})`)
+          .slice(0, isEnsembleMode ? 6 : 5)
+          .map(ex => `  * ${ex.speaker ? `[${ex.speaker}] ` : ''}"${ex.quote}" (${ex.device})`)
           .join('\n')
       : '';
 
-  console.log(`Extracted text payload length: ${fullText.length} characters. Fracturing into stanzas...`);
-  const chunks = chunkTextSmart(fullText, 20000);
+  const castDynamicsBlock =
+    isEnsembleMode && Array.isArray(authorProfile?.castDynamics) && authorProfile.castDynamics.length > 0
+      ? `\n### ENSEMBLE CAST & CONVERSATIONAL CHEMISTRY\n` +
+        (authorProfile.chemistryArc ? `${authorProfile.chemistryArc}\n` : '') +
+        authorProfile.castDynamics
+          .map(c => `- **${c.shortLabel || c.speaker}:** (${c.speaker} — ${c.role}) Tics: ${c.verbalTics} | Framing: ${c.framingInstinct} | Friction: ${c.frictionPairs}`)
+          .join('\n')
+      : isEnsembleMode && activeCastRoster.length > 0
+      ? `\n### ENSEMBLE CAST\n- Stage the poem as a rhymed dramatic verse roundtable featuring: ${activeCastRoster.join(', ')}.`
+      : '';
+
+  const ytContextHeader = formatYouTubeContextHeader(ytContext, activeCastRoster);
+  const episodeContextBlock = ytContextHeader
+    ? `\n### EPISODE / VIDEO CONTEXT (Use to infer speakers, guests, and topic shifts)\n${ytContextHeader}${
+        speakerTurnCount > 0
+          ? `\n- Note: Leading ">> " lines in the transcript indicate YouTube speaker transitions (that the speaker changed, not who spoke — infer identity from names, verbal tics, and context above).`
+          : ''
+      }`
+    : '';
+
+  let payloadForChunking = fullText;
+  let usedWindowSampling = false;
+  if (sampleWindows && fullText.length > maxSampleChars) {
+    const winRes = sampleTranscriptWindows(fullText, maxSampleChars);
+    payloadForChunking = winRes.sampled;
+    usedWindowSampling = winRes.wasSampled;
+    console.log(`📐 --sample-windows active: sampled Opening / Middle / Closing windows (${fullText.length} -> ${payloadForChunking.length} chars).`);
+  }
+
+  console.log(`Extracted text payload length: ${payloadForChunking.length} characters${usedWindowSampling ? ` (sampled from ${fullText.length})` : ''}. Fracturing into stanzas...`);
+  const chunks = chunkTextSmart(payloadForChunking, 20000);
   let activePoemBody = '';
 
   for (let i = 0; i < chunks.length; i++) {
@@ -1333,13 +1657,19 @@ async function runVersificationMode(url, targetModel, profileSlug = null, useCri
 
     const lensDirective =
       authorProfile && useCriticalLens
-        ? `\n- **Cross-Pollination Critical Lens (ACTIVE):** Treat the following Text Segment as external raw material observed through ${authorProfile.authorName}'s critical lens. Preserve the text's factual claims and events, but filter, judge, and reframe its premises through ${authorProfile.authorName}'s signature understatement, skepticism, and ironic detachment rather than adopting the original writer's sympathies.`
+        ? isEnsembleMode
+          ? `\n- **Ensemble Roundtable Lens (ACTIVE):** Treat the following external Text Segment as a fresh topic brought to the ${authorProfile.authorName} table. Preserve its factual claims, and stage the ensemble cast debating, poking holes in, and riffing on its premises in rhymed verse dialogue using each host's authentic framing instincts and friction dynamics.`
+          : `\n- **Cross-Pollination Critical Lens (ACTIVE):** Treat the following Text Segment as external raw material observed through ${authorProfile.authorName}'s critical lens. Preserve the text's factual claims and events, but filter, judge, and reframe its premises through ${authorProfile.authorName}'s signature understatement, skepticism, and ironic detachment rather than adopting the original writer's sympathies.`
         : '';
 
     const secondaryOverrideNote =
       activeGenreInfo?.isSecondary
         ? `\n- **SECONDARY FORM OVERRIDE ACTIVE:** Adapt ${authorProfile.authorName}'s voice into their secondary form (${activeGenreInfo.formLabel}: ${activeGenreInfo.meterAndStanza}) rather than their primary form.`
         : '';
+
+    const ensembleFormatRules = isEnsembleMode
+      ? `\n- **DRAMATIC VERSE DIALOGUE FORMAT:** Format speaker turns with bold uppercase speaker cues on their own line (e.g., **JASON:**, **CHAMATH:**, **FRIEDBERG:**, **SACKS:**) immediately above that speaker's rhymed verse lines. Preserve genuine back-and-forth repartee, interruptions, shared couplets, and contrasting viewpoints — do NOT collapse the panel into a single narrator.`
+      : '';
 
     const languageLockBlock = buildLanguageLockBlock(outputLangCode);
 
@@ -1350,10 +1680,17 @@ async function runVersificationMode(url, targetModel, profileSlug = null, useCri
 - **Target Form & Meter:** ${activeGenreInfo.meterAndStanza}${secondaryOverrideNote}
 - **Ironic & Rhetorical Posture:** ${authorProfile.stylisticInvariants?.ironicTemperature}
 - **Opening/Closing Cadence:** ${authorProfile.stylisticInvariants?.openingAndClosingMoves}${exemplarsBlock}
-- **Strict Anti-Patterns (Forbidden):** ${(authorProfile.antiPatterns || []).join('; ')}${lensDirective}
+- **Strict Anti-Patterns (Forbidden):** ${(authorProfile.antiPatterns || []).join('; ')}${lensDirective}${ensembleFormatRules}${castDynamicsBlock}${episodeContextBlock}
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw text poem stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
 - Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").${languageLockBlock}`
-      : `You are an elite traditional poet. Adapt this text segment into high-quality, deeply insightful, truthful, and humorous traditional rhymed and metrical verse.
+      : isEnsembleMode
+      ? `You are a master dramatic satirist and verse playwright. Adapt this multi-speaker discussion into a brisk, witty Restoration salon dialogue in strict rhymed metrical verse (heroic or tetrameter couplets, AABB).
+Guidelines:${ensembleFormatRules}${castDynamicsBlock}${episodeContextBlock}
+- Preserve the distinct personalities, arguments, interruptions, and humorous friction among the speakers.
+- Adhere strictly to clean rhyme and rhythmic swing; avoid loose slant rhymes or unrhymed prose script lines.
+- Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw verse dialogue stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
+- Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").${languageLockBlock}`
+      : `You are an elite traditional poet. Adapt this text segment into high-quality, deeply insightful, truthful, and humorous traditional rhymed and metrical verse.${episodeContextBlock}
 Guidelines:
 - Arrange layout into distinct, coherent stanzas.
 - Adhere strictly to traditional rhyme schemes (e.g. AABB or ABAB) and rhythm (e.g. flawless iambic pentameter or ballad meter). Avoid loose slant rhymes.
@@ -1524,6 +1861,7 @@ if (!activePoemBody.trim()) {
   const tagsList = [
     "Rewrite",
     "Verse",
+    ...(isEnsembleMode ? ["ensemble", "dialogue"] : []),
     engineLabel.toLowerCase().replace(/[^a-z0-9-]+/g, '-'),
     ...(authorProfile ? [authorProfile.authorSlug, genreKeySlug] : ["versification"])
   ];
@@ -1545,13 +1883,19 @@ const frontMatter = [
        `profile_readings: ${authorProfile.readingsCount}`
      ]
    : []),
+ ...(isEnsembleMode ? [`profile_mode: "ensemble"`] : []),
  ...(outputLangCode ? [`output_language: ${JSON.stringify(outputLangCode)}`] : []),
  "---"
 ].join('\n');
 
 const langBannerPart = outputLangName ? ` • **Output Language:** \`${outputLangName}\`` : '';
+const castBannerLine = isEnsembleMode && activeCastRoster.length > 0
+ ? `> **Ensemble Cast:** ${activeCastRoster.join(' • ')}  \n`
+ : '';
 const profileBanner = authorProfile
- ? `> **Prosodic Alter-Ego:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\`${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
+ ? `> **${isEnsembleMode ? 'Ensemble Verse Persona' : 'Prosodic Alter-Ego'}:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n${castBannerLine}> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\`${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
+ : isEnsembleMode
+ ? `> **Ensemble Dialogue Mode:** *Restoration Salon Verse*  \n${castBannerLine}> **Inference Engine:** \`${engineLabel}\`${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
  : `[${JSON.stringify(targetFetchUrl)}](${JSON.stringify(targetFetchUrl)})\n\n`;
 
  
@@ -1687,7 +2031,19 @@ async function main() {
       const profileSlug = process.argv.find(a => a.startsWith('--profile='))?.split('=')[1]?.trim() || null;
       const useCriticalLens = process.argv.includes('--lens') || process.argv.includes('--satirize');
       const useSecondaryForm = process.argv.includes('--secondary-form') || process.argv.includes('--alt-form');
-      await runVersificationMode(urlArg, resolvedModel.id, profileSlug, useCriticalLens, useSecondaryForm, outputLangCode);
+      const rawModeArg = process.argv.find(a => a.startsWith('--mode='))?.split('=').slice(1).join('=').trim().toLowerCase() || '';
+      const forceEnsemble = rawModeArg === 'ensemble' || rawModeArg === 'panel' || process.argv.includes('--ensemble');
+      const castArg = process.argv.find(a => a.startsWith('--cast='))?.split('=').slice(1).join('=').trim() || '';
+      const explicitCast = castArg ? castArg.split(',').map(s => s.trim()).filter(Boolean) : [];
+      const sampleWindows = process.argv.includes('--sample-windows');
+      const maxCharsArg = process.argv.find(a => a.startsWith('--max-chars='))?.split('=')[1];
+      const maxSampleChars = Math.max(6000, parseInt(maxCharsArg || '28000', 10) || 28000);
+      await runVersificationMode(urlArg, resolvedModel.id, profileSlug, useCriticalLens, useSecondaryForm, outputLangCode, {
+        forceEnsemble,
+        explicitCast,
+        sampleWindows,
+        maxSampleChars
+      });
       return;
     }
 
