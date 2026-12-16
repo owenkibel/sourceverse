@@ -1400,6 +1400,191 @@ async function callGeminiVersifier(modelName, promptText) {
   });
 }
 
+function normalizeSpeakerMatchStr(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function speakerNamesMatch(candidateName, candidateShort, targetName) {
+  const targetNorm = normalizeSpeakerMatchStr(targetName);
+  if (!targetNorm) return false;
+  const candNorm = normalizeSpeakerMatchStr(candidateName);
+  const shortNorm = normalizeSpeakerMatchStr(candidateShort);
+
+  if (candNorm && (candNorm === targetNorm || candNorm.includes(targetNorm) || targetNorm.includes(candNorm))) {
+    return true;
+  }
+  if (shortNorm && (shortNorm === targetNorm || targetNorm.split(' ').includes(shortNorm))) {
+    return true;
+  }
+
+  const targetTokens = targetNorm.split(' ').filter(t => t.length > 2);
+  const candTokens = candNorm.split(' ').filter(t => t.length > 2);
+  if (targetTokens.length >= 2 && candTokens.length >= 2) {
+    const tLast = targetTokens[targetTokens.length - 1];
+    const cLast = candTokens[candTokens.length - 1];
+    if (tLast === cLast && targetTokens[0] === candTokens[0]) return true;
+  }
+  return false;
+}
+
+async function resolveGenSpeakerIsolation({
+  isEnsembleMode,
+  authorProfile,
+  explicitTargetSpeaker = '',
+  fromEnsembleSlug = '',
+  excludedSpeakers = [],
+  explicitCastList = []
+}) {
+  if (isEnsembleMode) {
+    return {
+      active: false,
+      targetSpeaker: '',
+      fromEnsembleSlug: '',
+      targetFingerprint: null,
+      negativeFilters: [],
+      combinedCast: explicitCastList
+    };
+  }
+
+  const hasTrigger = Boolean(
+    explicitTargetSpeaker || fromEnsembleSlug || excludedSpeakers.length > 0
+  );
+  if (!hasTrigger) {
+    return {
+      active: false,
+      targetSpeaker: '',
+      fromEnsembleSlug: '',
+      targetFingerprint: null,
+      negativeFilters: [],
+      combinedCast: explicitCastList
+    };
+  }
+
+  const resolvedTarget = explicitTargetSpeaker || authorProfile?.authorName || '';
+  if (!resolvedTarget) {
+    return {
+      active: false,
+      targetSpeaker: '',
+      fromEnsembleSlug: '',
+      targetFingerprint: null,
+      negativeFilters: [],
+      combinedCast: explicitCastList
+    };
+  }
+
+  let ensembleProfile = null;
+  let cleanEnsembleSlug = '';
+  if (fromEnsembleSlug) {
+    cleanEnsembleSlug = fromEnsembleSlug.replace(/\.json$/i, '').toLowerCase();
+    const ensemblePath = path.join(process.cwd(), 'author-profiles', `${cleanEnsembleSlug}.json`);
+    try {
+      ensembleProfile = JSON.parse(await fs.readFile(ensemblePath, 'utf8'));
+    } catch (e) {
+      console.error(`❌ Could not load --from-ensemble profile at ${ensemblePath}: ${e.message}`);
+      process.exit(1);
+    }
+  }
+
+  let targetFingerprint = null;
+  const negativeFilters = [];
+  const seenNeg = new Set();
+
+  const addNeg = (entry) => {
+    const norm = normalizeSpeakerMatchStr(entry.speaker);
+    if (!norm || seenNeg.has(norm)) return;
+    if (speakerNamesMatch(entry.speaker, entry.shortLabel || '', resolvedTarget)) return;
+    seenNeg.add(norm);
+    negativeFilters.push(entry);
+  };
+
+  const dynamics = Array.isArray(ensembleProfile?.castDynamics) ? ensembleProfile.castDynamics : [];
+  for (const dyn of dynamics) {
+    if (speakerNamesMatch(dyn.speaker, dyn.shortLabel, resolvedTarget)) {
+      targetFingerprint = dyn;
+    } else {
+      addNeg({
+        speaker: dyn.speaker,
+        shortLabel: dyn.shortLabel || '',
+        role: dyn.role || 'Co-host',
+        verbalTics: dyn.verbalTics || '',
+        framingInstinct: dyn.framingInstinct || ''
+      });
+    }
+  }
+
+  for (const exName of excludedSpeakers) {
+    addNeg({
+      speaker: exName,
+      shortLabel: '',
+      role: 'Interviewer / Co-host (exclude)',
+      verbalTics: '',
+      framingInstinct: ''
+    });
+  }
+
+  for (const castMember of explicitCastList) {
+    addNeg({
+      speaker: castMember,
+      shortLabel: '',
+      role: 'Other participant on panel (exclude)',
+      verbalTics: '',
+      framingInstinct: ''
+    });
+  }
+
+  const combinedCast = [...new Set([
+    ...explicitCastList,
+    ...(Array.isArray(ensembleProfile?.castRoster) ? ensembleProfile.castRoster : []),
+    resolvedTarget,
+    ...excludedSpeakers
+  ].filter(Boolean))];
+
+  return {
+    active: true,
+    targetSpeaker: resolvedTarget,
+    fromEnsembleSlug: cleanEnsembleSlug,
+    targetFingerprint,
+    negativeFilters,
+    combinedCast
+  };
+}
+
+function buildGenSpeakerIsolationBlock(isolation) {
+  if (!isolation?.active) return '';
+  const lines = [
+    `\n### TARGET SPEAKER ISOLATION (ACTIVE — "${isolation.targetSpeaker}" ONLY)`,
+    `- Versify ONLY the arguments, observations, anecdotes, and conclusions spoken by **${isolation.targetSpeaker}**.`,
+    `- Treat interviewer questions, co-host banter, ad reads, or guest remarks purely as silent conversational context — do NOT adopt other speakers' theses, stories, or jokes as the narrator's own.`,
+    `- Even if ${isolation.targetSpeaker} occasionally asks questions as an interviewer, focus the poem on ${isolation.targetSpeaker}'s own framing and commentary rather than turning the guest's answers into ${isolation.targetSpeaker}'s voice.`,
+    `- If a chunk contains virtually no substantive turns from ${isolation.targetSpeaker}, output exactly \`[NO_TARGET_SPEAKER_TURNS]\` and nothing else for that chunk.`
+  ];
+
+  if (isolation.targetFingerprint) {
+    const tf = isolation.targetFingerprint;
+    lines.push(
+      `- **Target Speaker Fingerprint (from \`${isolation.fromEnsembleSlug}.json\`):** ${tf.speaker}${tf.shortLabel ? ` (${tf.shortLabel})` : ''} — Role: ${tf.role}. Verbal tics: ${tf.verbalTics}. Framing instinct: ${tf.framingInstinct}.`
+    );
+  }
+
+  if (isolation.negativeFilters?.length > 0) {
+    lines.push(`- **EXCLUDED SPEAKERS (NEGATIVE-FILTER HINTS — IGNORE THEIR TURNS):**`);
+    for (const nf of isolation.negativeFilters) {
+      const detailParts = [
+        nf.role ? `Role: ${nf.role}` : '',
+        nf.verbalTics ? `Tics: ${nf.verbalTics}` : '',
+        nf.framingInstinct ? `Framing: ${nf.framingInstinct}` : ''
+      ].filter(Boolean).join(' | ');
+      lines.push(`  * **${nf.speaker}**${detailParts ? ` (${detailParts})` : ''}`);
+    }
+  }
+
+  return lines.join('\n');
+}
+
 async function runVersificationMode(
   url,
   targetModel,
@@ -1413,7 +1598,10 @@ async function runVersificationMode(
     forceEnsemble = false,
     explicitCast = [],
     sampleWindows = false,
-    maxSampleChars = 28000
+    maxSampleChars = 28000,
+    targetSpeaker = '',
+    fromEnsembleSlug = '',
+    excludedSpeakers = []
   } = options;
   const outputLangName = resolveOutputLanguage(outputLangCode);
   console.log(`\n🚀 Entering Versification Mode for URL: ${url}`);
@@ -1602,12 +1790,30 @@ async function runVersificationMode(
   }
 
   const isEnsembleMode = Boolean(forceEnsemble || authorProfile?.profileMode === 'ensemble');
-  const activeCastRoster = explicitCast.length > 0
+  const speakerIsolation = await resolveGenSpeakerIsolation({
+    isEnsembleMode,
+    authorProfile,
+    explicitTargetSpeaker: targetSpeaker,
+    fromEnsembleSlug,
+    excludedSpeakers,
+    explicitCastList: explicitCast
+  });
+
+  const activeCastRoster = speakerIsolation.active
+    ? speakerIsolation.combinedCast
+    : explicitCast.length > 0
     ? explicitCast
     : (Array.isArray(authorProfile?.castRoster) ? authorProfile.castRoster : []);
 
   if (isEnsembleMode) {
     console.log(`   🎭 Ensemble Dialogue Mode ACTIVE${activeCastRoster.length ? ` (Cast: ${activeCastRoster.join(', ')})` : ''}`);
+  } else if (speakerIsolation.active) {
+    const negNames = speakerIsolation.negativeFilters.map(n => n.speaker).join(', ');
+    console.log(
+      `   🎯 Target Speaker Isolation ACTIVE: "${speakerIsolation.targetSpeaker}"${
+        speakerIsolation.fromEnsembleSlug ? ` | from-ensemble=${speakerIsolation.fromEnsembleSlug}` : ''
+      }${negNames ? ` | excluding=[${negNames}]` : ''}`
+    );
   }
 
   const exemplarsBlock =
@@ -1630,6 +1836,7 @@ async function runVersificationMode(
       ? `\n### ENSEMBLE CAST\n- Stage the poem as a rhymed dramatic verse roundtable featuring: ${activeCastRoster.join(', ')}.`
       : '';
 
+  const speakerIsolationBlock = buildGenSpeakerIsolationBlock(speakerIsolation);
   const ytContextHeader = formatYouTubeContextHeader(ytContext, activeCastRoster);
   const episodeContextBlock = ytContextHeader
     ? `\n### EPISODE / VIDEO CONTEXT (Use to infer speakers, guests, and topic shifts)\n${ytContextHeader}${
@@ -1680,7 +1887,7 @@ async function runVersificationMode(
 - **Target Form & Meter:** ${activeGenreInfo.meterAndStanza}${secondaryOverrideNote}
 - **Ironic & Rhetorical Posture:** ${authorProfile.stylisticInvariants?.ironicTemperature}
 - **Opening/Closing Cadence:** ${authorProfile.stylisticInvariants?.openingAndClosingMoves}${exemplarsBlock}
-- **Strict Anti-Patterns (Forbidden):** ${(authorProfile.antiPatterns || []).join('; ')}${lensDirective}${ensembleFormatRules}${castDynamicsBlock}${episodeContextBlock}
+- **Strict Anti-Patterns (Forbidden):** ${(authorProfile.antiPatterns || []).join('; ')}${lensDirective}${ensembleFormatRules}${castDynamicsBlock}${speakerIsolationBlock}${episodeContextBlock}
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw text poem stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
 - Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").${languageLockBlock}`
       : isEnsembleMode
@@ -1690,7 +1897,7 @@ Guidelines:${ensembleFormatRules}${castDynamicsBlock}${episodeContextBlock}
 - Adhere strictly to clean rhyme and rhythmic swing; avoid loose slant rhymes or unrhymed prose script lines.
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw verse dialogue stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
 - Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").${languageLockBlock}`
-      : `You are an elite traditional poet. Adapt this text segment into high-quality, deeply insightful, truthful, and humorous traditional rhymed and metrical verse.${episodeContextBlock}
+      : `You are an elite traditional poet. Adapt this text segment into high-quality, deeply insightful, truthful, and humorous traditional rhymed and metrical verse.${speakerIsolationBlock}${episodeContextBlock}
 Guidelines:
 - Arrange layout into distinct, coherent stanzas.
 - Adhere strictly to traditional rhyme schemes (e.g. AABB or ABAB) and rhythm (e.g. flawless iambic pentameter or ballad meter). Avoid loose slant rhymes.
@@ -1786,6 +1993,15 @@ Guidelines:
             .replace(/<thought>|<\/thought>|Thinking\.\.\.|\.\.\.done thinking\./gi, '')
             .trim();
         }
+      }
+
+      if (speakerIsolation.active && stanzas && /\[NO_TARGET_SPEAKER_TURNS\]/i.test(stanzas)) {
+        const cleanedNoTurn = stanzas.replace(/\[NO_TARGET_SPEAKER_TURNS\]/gi, '').trim();
+        if (!cleanedNoTurn) {
+          console.log(`⏭️ [Chunk ${i + 1}/${chunks.length}] Target speaker "${speakerIsolation.targetSpeaker}" had no substantive turns in this chunk; skipping.`);
+          continue;
+        }
+        stanzas = cleanedNoTurn;
       }
 
       if (!stanzas) {
@@ -1884,16 +2100,18 @@ const frontMatter = [
      ]
    : []),
  ...(isEnsembleMode ? [`profile_mode: "ensemble"`] : []),
+ ...(speakerIsolation.active ? [`target_speaker: ${JSON.stringify(speakerIsolation.targetSpeaker)}`] : []),
  ...(outputLangCode ? [`output_language: ${JSON.stringify(outputLangCode)}`] : []),
  "---"
 ].join('\n');
 
 const langBannerPart = outputLangName ? ` • **Output Language:** \`${outputLangName}\`` : '';
+const targetSpeakerBannerPart = speakerIsolation.active ? ` • **Isolated Speaker:** \`${speakerIsolation.targetSpeaker}\`` : '';
 const castBannerLine = isEnsembleMode && activeCastRoster.length > 0
  ? `> **Ensemble Cast:** ${activeCastRoster.join(' • ')}  \n`
  : '';
 const profileBanner = authorProfile
- ? `> **${isEnsembleMode ? 'Ensemble Verse Persona' : 'Prosodic Alter-Ego'}:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n${castBannerLine}> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\`${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
+ ? `> **${isEnsembleMode ? 'Ensemble Verse Persona' : 'Prosodic Alter-Ego'}:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n${castBannerLine}> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\`${targetSpeakerBannerPart}${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
  : isEnsembleMode
  ? `> **Ensemble Dialogue Mode:** *Restoration Salon Verse*  \n${castBannerLine}> **Inference Engine:** \`${engineLabel}\`${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
  : `[${JSON.stringify(targetFetchUrl)}](${JSON.stringify(targetFetchUrl)})\n\n`;
@@ -1914,7 +2132,7 @@ const wordCount = fullText.trim().split(/\s+/).filter(Boolean).length;
     `- **Source URL:** ${targetFetchUrl}`,
     `- **Extraction Method:** \`${scrapeMethod}\``,
     `- **Extracted Payload:** ${wordCount} words (${fullText.length} characters across ${chunks.length} context block${chunks.length === 1 ? '' : 's'})`,
-    `- **Versification Engine:** \`${engineLabel}\`${authorProfile ? ` • **Profile:** \`${authorProfile.authorSlug}\` (Reading #${authorProfile.readingsCount})` : ''}${outputLangCode ? ` • **Language Lock:** \`${outputLangName} (${outputLangCode})\`` : ''}`,
+    `- **Versification Engine:** \`${engineLabel}\`${authorProfile ? ` • **Profile:** \`${authorProfile.authorSlug}\` (Reading #${authorProfile.readingsCount})` : ''}${speakerIsolation.active ? ` • **Isolated Speaker:** \`${speakerIsolation.targetSpeaker}\`` : ''}${outputLangCode ? ` • **Language Lock:** \`${outputLangName} (${outputLangCode})\`` : ''}`,
     "",
     "```text",
     safeRawText,
@@ -2038,11 +2256,21 @@ async function main() {
       const sampleWindows = process.argv.includes('--sample-windows');
       const maxCharsArg = process.argv.find(a => a.startsWith('--max-chars='))?.split('=')[1];
       const maxSampleChars = Math.max(6000, parseInt(maxCharsArg || '28000', 10) || 28000);
+      const targetSpeaker = process.argv.find(a => a.startsWith('--target-speaker='))?.split('=').slice(1).join('=').trim() || '';
+      const fromEnsembleSlug = process.argv.find(a => a.startsWith('--from-ensemble='))?.split('=').slice(1).join('=').trim() || '';
+      const rawExclArg =
+        process.argv.find(a => a.startsWith('--exclude-speakers='))?.split('=').slice(1).join('=').trim() ||
+        process.argv.find(a => a.startsWith('--interviewers='))?.split('=').slice(1).join('=').trim() ||
+        '';
+      const excludedSpeakers = rawExclArg ? rawExclArg.split(',').map(s => s.trim()).filter(Boolean) : [];
       await runVersificationMode(urlArg, resolvedModel.id, profileSlug, useCriticalLens, useSecondaryForm, outputLangCode, {
         forceEnsemble,
         explicitCast,
         sampleWindows,
-        maxSampleChars
+        maxSampleChars,
+        targetSpeaker,
+        fromEnsembleSlug,
+        excludedSpeakers
       });
       return;
     }

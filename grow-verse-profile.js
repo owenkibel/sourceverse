@@ -35,6 +35,14 @@ const explicitCast = castArg
   ? castArg.split(',').map(s => s.trim()).filter(Boolean)
   : [];
 const targetSpeakerArg = args.find(a => a.startsWith('--target-speaker='))?.split('=').slice(1).join('=').trim() || '';
+const fromEnsembleArg = args.find(a => a.startsWith('--from-ensemble='))?.split('=').slice(1).join('=').trim() || '';
+const rawExcludeSpeakersArg =
+  args.find(a => a.startsWith('--exclude-speakers='))?.split('=').slice(1).join('=').trim() ||
+  args.find(a => a.startsWith('--interviewers='))?.split('=').slice(1).join('=').trim() ||
+  '';
+const explicitExcludedSpeakers = rawExcludeSpeakersArg
+  ? rawExcludeSpeakersArg.split(',').map(s => s.trim()).filter(Boolean)
+  : [];
 const allowPaidPreview = args.includes('--allow-paid-preview');
 const backfillMusic = args.includes('--backfill-music');
 const noWhisper = args.includes('--no-whisper');
@@ -1247,7 +1255,202 @@ async function callProfileJsonLLM(systemPrompt, userPayload, taskLabel = 'Evolvi
   }
 }
 
-async function evolveProfileWithLLM(authorName, existingProfile, columnData, sourceUrl, profileMode = 'solo', activeCast = []) {
+function normalizeSpeakerMatchStr(str) {
+  return String(str || '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function speakerNamesMatch(candidateName, candidateShort, targetName) {
+  const targetNorm = normalizeSpeakerMatchStr(targetName);
+  if (!targetNorm) return false;
+  const candNorm = normalizeSpeakerMatchStr(candidateName);
+  const shortNorm = normalizeSpeakerMatchStr(candidateShort);
+
+  if (candNorm && (candNorm === targetNorm || candNorm.includes(targetNorm) || targetNorm.includes(candNorm))) {
+    return true;
+  }
+  if (shortNorm && (shortNorm === targetNorm || targetNorm.split(' ').includes(shortNorm))) {
+    return true;
+  }
+
+  const targetTokens = targetNorm.split(' ').filter(t => t.length > 2);
+  const candTokens = candNorm.split(' ').filter(t => t.length > 2);
+  if (targetTokens.length >= 2 && candTokens.length >= 2) {
+    const tLast = targetTokens[targetTokens.length - 1];
+    const cLast = candTokens[candTokens.length - 1];
+    if (tLast === cLast && targetTokens[0] === candTokens[0]) return true;
+  }
+  return false;
+}
+
+async function resolveSpeakerIsolationContext({
+  authorName,
+  profileMode,
+  explicitCastList = [],
+  targetSpeaker = '',
+  fromEnsembleSlug = '',
+  excludedSpeakers = []
+}) {
+  if (profileMode === 'ensemble') {
+    return {
+      active: false,
+      targetSpeaker: '',
+      fromEnsembleSlug: '',
+      targetFingerprint: null,
+      ensembleExemplars: [],
+      negativeFilters: [],
+      combinedCast: explicitCastList
+    };
+  }
+
+  const hasIsolationTrigger = Boolean(
+    targetSpeaker || fromEnsembleSlug || excludedSpeakers.length > 0
+  );
+  if (!hasIsolationTrigger) {
+    return {
+      active: false,
+      targetSpeaker: '',
+      fromEnsembleSlug: '',
+      targetFingerprint: null,
+      ensembleExemplars: [],
+      negativeFilters: [],
+      combinedCast: explicitCastList
+    };
+  }
+
+  const resolvedTarget = targetSpeaker || authorName;
+  let ensembleProfile = null;
+  let cleanEnsembleSlug = '';
+
+  if (fromEnsembleSlug) {
+    cleanEnsembleSlug = fromEnsembleSlug.replace(/\.json$/i, '').toLowerCase();
+    const ensemblePath = path.join(PROFILES_DIR, `${cleanEnsembleSlug}.json`);
+    try {
+      ensembleProfile = JSON.parse(await fs.readFile(ensemblePath, 'utf8'));
+    } catch (err) {
+      throw new Error(`Could not load --from-ensemble profile at ${ensemblePath}: ${err.message}`);
+    }
+  }
+
+  let targetFingerprint = null;
+  const negativeFilters = [];
+  const seenNegNorms = new Set();
+
+  const addNegativeFilter = (entry) => {
+    const norm = normalizeSpeakerMatchStr(entry.speaker);
+    if (!norm || seenNegNorms.has(norm)) return;
+    if (speakerNamesMatch(entry.speaker, entry.shortLabel || '', resolvedTarget)) return;
+    seenNegNorms.add(norm);
+    negativeFilters.push(entry);
+  };
+
+  const dynamics = Array.isArray(ensembleProfile?.castDynamics) ? ensembleProfile.castDynamics : [];
+  for (const dyn of dynamics) {
+    if (speakerNamesMatch(dyn.speaker, dyn.shortLabel, resolvedTarget)) {
+      targetFingerprint = dyn;
+    } else {
+      addNegativeFilter({
+        speaker: dyn.speaker,
+        shortLabel: dyn.shortLabel || '',
+        role: dyn.role || 'Co-host',
+        verbalTics: dyn.verbalTics || '',
+        framingInstinct: dyn.framingInstinct || ''
+      });
+    }
+  }
+
+  for (const exName of excludedSpeakers) {
+    addNegativeFilter({
+      speaker: exName,
+      shortLabel: '',
+      role: 'Interviewer / Co-host (exclude)',
+      verbalTics: '',
+      framingInstinct: ''
+    });
+  }
+
+  for (const castMember of explicitCastList) {
+    addNegativeFilter({
+      speaker: castMember,
+      shortLabel: '',
+      role: 'Other participant on panel (exclude)',
+      verbalTics: '',
+      framingInstinct: ''
+    });
+  }
+
+  const ensembleExemplars = (Array.isArray(ensembleProfile?.voiceExemplars) ? ensembleProfile.voiceExemplars : [])
+    .filter(ex => ex && ex.speaker && speakerNamesMatch(ex.speaker, '', resolvedTarget))
+    .slice(0, 3);
+
+  const combinedCast = [...new Set([
+    ...explicitCastList,
+    ...(Array.isArray(ensembleProfile?.castRoster) ? ensembleProfile.castRoster : []),
+    resolvedTarget,
+    ...excludedSpeakers
+  ].filter(Boolean))];
+
+  return {
+    active: true,
+    targetSpeaker: resolvedTarget,
+    fromEnsembleSlug: cleanEnsembleSlug,
+    targetFingerprint,
+    ensembleExemplars,
+    negativeFilters,
+    combinedCast
+  };
+}
+
+function buildSpeakerIsolationPromptBlock(isolation) {
+  if (!isolation?.active) return '';
+  const lines = [
+    `=== TARGET SPEAKER ISOLATION (STRICT — ACTIVE FOR "${isolation.targetSpeaker}") ===`,
+    `- Isolate ONLY turns spoken by **${isolation.targetSpeaker}**. Ignore all questions, prompts, banter, ad reads, introductions, or counter-arguments spoken by interviewers, co-hosts, or guests.`,
+    `- Note on role shifts: Even if ${isolation.targetSpeaker} occasionally interviews a guest in a given video, still ignore the guest's answers and mine ONLY ${isolation.targetSpeaker}'s own framing, commentary, and rhetorical cadence.`,
+    `- Absent-Speaker Guard: If **${isolation.targetSpeaker}** is actually absent from this recording (for example, a co-host filling in for ${isolation.targetSpeaker}, or an episode ${isolation.targetSpeaker} sat out) or contributes fewer than 3 substantive turns, set "targetSpeakerPresent": false in your JSON output and explain briefly in "targetSpeakerNotes".`
+  ];
+
+  if (isolation.targetFingerprint) {
+    const tf = isolation.targetFingerprint;
+    lines.push(
+      `- **Target Speaker Fingerprint (from \`${isolation.fromEnsembleSlug}.json\`):** ${tf.speaker}${tf.shortLabel ? ` (${tf.shortLabel})` : ''} — Role: ${tf.role}. Verbal tics: ${tf.verbalTics}. Framing instinct: ${tf.framingInstinct}. Friction pairs: ${tf.frictionPairs}.`
+    );
+  }
+
+  if (isolation.ensembleExemplars?.length > 0) {
+    lines.push(`- **Known Target Reference Lines (from \`${isolation.fromEnsembleSlug}.json\` — use to recognize ${isolation.targetSpeaker}'s voice across ">> " turns):**`);
+    for (const ex of isolation.ensembleExemplars) {
+      lines.push(`  * "${ex.quote}" (${ex.device})`);
+    }
+  }
+
+  if (isolation.negativeFilters?.length > 0) {
+    lines.push(`- **EXCLUDED SPEAKERS (NEGATIVE-FILTER HINTS — DO NOT ATTRIBUTE THESE TURNS TO ${isolation.targetSpeaker}):**`);
+    for (const nf of isolation.negativeFilters) {
+      const detailParts = [
+        nf.role ? `Role: ${nf.role}` : '',
+        nf.verbalTics ? `Tics: ${nf.verbalTics}` : '',
+        nf.framingInstinct ? `Framing: ${nf.framingInstinct}` : ''
+      ].filter(Boolean).join(' | ');
+      lines.push(`  * **${nf.speaker}**${detailParts ? ` (${detailParts})` : ''}`);
+    }
+  }
+
+  return lines.join('\n') + '\n\n';
+}
+
+async function evolveProfileWithLLM(
+  authorName,
+  existingProfile,
+  columnData,
+  sourceUrl,
+  profileMode = 'solo',
+  activeCast = [],
+  speakerIsolation = null
+) {
   const iterationNum = (existingProfile?.readingsCount || 0) + 1;
   const isEnsemble = profileMode === 'ensemble';
 
@@ -1267,6 +1470,9 @@ async function evolveProfileWithLLM(authorName, existingProfile, columnData, sou
   const ytContextHeader = formatYouTubeContextHeader(columnData.ytContext, activeCast);
   const hasTurnMarkers = (columnData.speakerTurnCount || 0) > 0;
 
+  const isolationActive = Boolean(!isEnsemble && speakerIsolation?.active);
+  const isolationTarget = speakerIsolation?.targetSpeaker || targetSpeakerArg || authorName;
+
   const transcriptNotice = columnData.isTranscript
     ? `=== SPOKEN TRANSCRIPT NOTICE ===
 This sample is a spoken-word video transcript (${columnData.method || 'YouTube transcript'}). Auto-captions or ASR may flatten punctuation, omit sentence breaks, or garble proper nouns.${
@@ -1276,11 +1482,13 @@ This sample is a spoken-word video transcript (${columnData.method || 'YouTube t
       }${
         isEnsemble
           ? ` Focus on capturing each recurring participant's distinct worldview, verbal tics, framing instincts, and the conversational chemistry/friction between them.`
-          : targetSpeakerArg
-          ? ` TARGET SPEAKER ISOLATION ACTIVE: Isolate ONLY ${targetSpeakerArg}'s turns and ignore interviewers, hosts, or other panelists.`
+          : isolationActive
+          ? ` TARGET SPEAKER ISOLATION ACTIVE: Follow the strict isolation rules below to extract ONLY ${isolationTarget}'s turns.`
           : ` Focus on ${authorName}'s spoken idioms, metaphors, deadpan pivots, analogies, and oral cadence; ignore ASR punctuation glitches. If brief interviewer/anchor prompts appear, isolate only ${authorName}'s own speech.`
       }\n\n`
     : '';
+
+  const isolationBlock = isolationActive ? buildSpeakerIsolationPromptBlock(speakerIsolation) : '';
 
   const contextSection = ytContextHeader
     ? `=== EPISODE / VIDEO CONTEXT ===\n${ytContextHeader}\n\n`
@@ -1408,7 +1616,11 @@ ${genreConstraintDirective}
 ### RULES FOR ITERATIVE PROMPT GROWTH (READING #${iterationNum})
 1. **Separate Invariant Voice from Topical & Biographical Content:** Do NOT hardcode specific anecdotes, resume titles, committees, or closing jokes from a single article as mandatory elements for every poem. Extract *how* the author thinks, frames premises, qualifies claims, and lands observations so the prompt works cleanly on any topic.
 2. **Primary + Secondary Verse Form:** Assign a **primaryGenreKey** for the author's signature long-form essay voice, AND a distinct **secondaryGenreKey** suited to a contrasting register or piece length (e.g., high-gravity declamatory indictment vs. conversational epistle, or punchy epigrams for short posts). Explain clearly in "whenToUseSecondary" when to invoke the secondary form.
-3. **Verbatim Voice Exemplars (3 to 5 Micro-Excerpts):** Maintain a curated bank of **3 to 5 short, strictly verbatim 1–2 sentence prose quotes** copied directly from ${authorName}'s columns that best capture their authentic rhythm, irony, or lexical turn. When an existing profile already has exemplars, keep the strongest prior quotes and add/swap in 1–2 standout verbatim sentences from the new column (capped at 5 total). Never invent or paraphrase quotes.
+3. **Verbatim Voice Exemplars (3 to 5 Micro-Excerpts):** Maintain a curated bank of **3 to 5 short, strictly verbatim 1–2 sentence quotes** copied directly from ${authorName}'s ${columnData.isTranscript ? 'verified speech' : 'columns'} that best capture their authentic rhythm, irony, or lexical turn. When an existing profile already has exemplars, keep the strongest prior quotes and add/swap in 1–2 standout verbatim sentences from the new sample (capped at 5 total). Never invent or paraphrase quotes.${
+  isolationActive
+    ? ` **STRICT MULTI-SPEAKER EXEMPLAR GUARD:** Because this transcript contains multiple speakers marked only with ">> ", ONLY extract a verbatim exemplar from a turn that is UNAMBIGUOUSLY spoken by ${isolationTarget} (confirmed by direct address, distinctive known voice/tics, or a sustained monologue turn). Skip short or ambiguous banter turns rather than risking attributing an interviewer's or co-host's line to ${isolationTarget}. If no unambiguous standout quote appears in this episode, keep the existing high-confidence exemplars unchanged.`
+    : ''
+}
 4. **Preserve, Refine & Prevent Prompt Bloat:** If an existing profile is provided (Readings 1..${iterationNum - 1}), keep its strongest insights, prune anything overly narrow, and keep "masterVersePrompt" crisp and tightly focused (~220–360 words max) so it never bloats across repeated readings.
 5. **Elastic Acoustic Scansion (No Rigid Syllable-Counting Traps):** Frame metrical rules in terms of natural stress beats, acoustic swing, and stanzaic architecture rather than rigid integer syllable-policing. Explicitly allow classical prosodic substitutions (such as initial trochaic inversions or natural elisions on modern names/terms) so downstream verse models compose smoothly by ear.
 6. **Strict Anti-Patterns:** Define what a verse adaptation of ${authorName} must NEVER do (e.g., never use bombastic exclamation marks, never pad lines with archaic "doth/thee/thou", never turn dry understatement into broad slapstick).
@@ -1437,11 +1649,17 @@ ${
     : `=== INITIAL READING (NO PRIOR PROFILE YET) ===\nBuild the foundational verse profile from scratch.`
 }
 
-${contextSection}${transcriptNotice}=== NEW ${columnData.isTranscript ? 'SPOKEN TRANSCRIPT' : 'PROSE COLUMN'} SAMPLE (${columnData.title}) ===
+${contextSection}${isolationBlock}${transcriptNotice}=== NEW ${columnData.isTranscript ? 'SPOKEN TRANSCRIPT' : 'PROSE COLUMN'} SAMPLE (${columnData.title}) ===
 ${sampleText}
 
 Return a valid JSON object matching this exact structure:
-{
+{${
+  isolationActive
+    ? `
+  "targetSpeakerPresent": true,
+  "targetSpeakerNotes": "Brief 1-sentence confirmation of ${isolationTarget}'s presence/role in this transcript (set targetSpeakerPresent to false if ${isolationTarget} is absent or speaks fewer than 3 substantive turns)",`
+    : ''
+}
   "verseGenreMatch": {
     "primaryGenreKey": "One of the taxonomy keys (e.g. HORATIAN_EPISTOLARY_COUPLETS or AUDENESQUE_SOCIETY_QUATRAINS)",
     "formLabel": "Human-readable name of the primary poetic form",
@@ -1613,9 +1831,30 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
 
   const profileMode = explicitMode || existingProfile?.profileMode || 'solo';
   const isEnsemble = profileMode === 'ensemble';
-  const activeCast = explicitCast.length > 0
+
+  const speakerIsolation = await resolveSpeakerIsolationContext({
+    authorName,
+    profileMode,
+    explicitCastList: explicitCast,
+    targetSpeaker: targetSpeakerArg,
+    fromEnsembleSlug: fromEnsembleArg,
+    excludedSpeakers: explicitExcludedSpeakers
+  });
+
+  const activeCast = speakerIsolation.active
+    ? speakerIsolation.combinedCast
+    : explicitCast.length > 0
     ? explicitCast
     : (Array.isArray(existingProfile?.castRoster) ? existingProfile.castRoster : []);
+
+  if (speakerIsolation.active) {
+    const negNames = speakerIsolation.negativeFilters.map(n => n.speaker).join(', ');
+    console.log(
+      `🎯 Speaker Isolation ACTIVE: target="${speakerIsolation.targetSpeaker}"${
+        speakerIsolation.fromEnsembleSlug ? ` | from-ensemble=${speakerIsolation.fromEnsembleSlug}` : ''
+      }${negNames ? ` | excluding=[${negNames}]` : ''}`
+    );
+  }
 
   const targetKey = canonicalIngestKey(targetUrl);
   const alreadyIngested = (existingProfile?.ingestedUrls || []).some(
@@ -1646,8 +1885,20 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
     columnData,
     targetUrl,
     profileMode,
-    activeCast
+    activeCast,
+    speakerIsolation
   );
+
+  // Absent-speaker guard: skip profile mutation if target speaker did not appear in this episode
+  if (speakerIsolation.active && parsed.targetSpeakerPresent === false) {
+    console.warn(
+      `⏭️  Target speaker "${speakerIsolation.targetSpeaker}" absent or insufficient in "${columnData.title}" — skipping profile update.`
+    );
+    if (parsed.targetSpeakerNotes) {
+      console.warn(`   ℹ️  Note: ${parsed.targetSpeakerNotes}`);
+    }
+    return;
+  }
 
   // Sanitize and cap verbatim voice exemplars (6 for ensemble, 5 for solo)
   const exemplarCap = isEnsemble ? 6 : 5;
@@ -1675,6 +1926,15 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
       title: columnData.title,
       extractionMethod: columnData.method || 'HTML/DOM',
       ...(columnData.speakerTurnCount ? { speakerTurnCount: columnData.speakerTurnCount } : {}),
+      ...(speakerIsolation.active
+        ? {
+            speakerIsolation: {
+              targetSpeaker: speakerIsolation.targetSpeaker,
+              ...(speakerIsolation.fromEnsembleSlug ? { fromEnsemble: speakerIsolation.fromEnsembleSlug } : {}),
+              excludedSpeakers: speakerIsolation.negativeFilters.map(n => n.speaker)
+            }
+          }
+        : {}),
       modelUsed,
       genreMatched: parsed.verseGenreMatch?.primaryGenreKey,
       secondaryGenreMatched: parsed.verseGenreMatch?.secondaryGenreKey || null,
@@ -1848,7 +2108,9 @@ async function main() {
   Solo Author    : bun grow-verse-profile.js --author="John Kennedy" --urls-file=john-kennedy-yt-urls.txt
   Ensemble Panel : bun grow-verse-profile.js --author="All-In Podcast" --mode=ensemble --cast="Jason Calacanis,Chamath Palihapitiya,David Friedberg,David Sacks" --urls-file=all-in-yt-urls.txt
   Backfill Music : bun grow-verse-profile.js --backfill-music [--author="John Kennedy" | --profile=john-kennedy] [--force]
-  Options        : --mode=solo|ensemble | --cast="A,B,C" | --target-speaker="Name" | --4-hydrogen (default) | --4-argon | --3.8-flash | --3.5-lite | --grok | --model=<id> | --genre=<KEY> | --no-horatian | --allow-paid-preview | --no-whisper | --max-audio-sec=600 | --no-follow-youtube | --no-yt-context | --force`);
+  Solo Spinoff   : bun grow-verse-profile.js --author="David Sacks" --from-ensemble=all-in-podcast --target-speaker="David Sacks" --urls-file=all-in-podcast-yt-urls.txt
+  Interview Show : bun grow-verse-profile.js --author="Victor Davis Hanson" --target-speaker="Victor Davis Hanson" --interviewers="Sami Winc,Jack Fowler" --urls-file=vdh-yt-urls.txt
+  Options        : --mode=solo|ensemble | --cast="A,B,C" | --target-speaker="Name" | --from-ensemble=<slug> | --interviewers="A,B" (or --exclude-speakers="A,B") | --4-hydrogen (default) | --4-argon | --3.8-flash | --3.5-lite | --grok | --model=<id> | --genre=<KEY> | --no-horatian | --allow-paid-preview | --no-whisper | --max-audio-sec=600 | --no-follow-youtube | --no-yt-context | --force`);
     process.exit(1);
   }
 
