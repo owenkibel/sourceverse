@@ -1258,6 +1258,238 @@ function sampleTranscriptWindows(text, maxChars = 28000) {
   return { sampled, wasSampled: true };
 }
 
+/**
+ * Strips host-read podcast sponsor blocks (e.g., JRE mid-roll ads for BioOptimizers,
+ * Visible, Armra, Squarespace, ZipRecruiter) and standard show intro bumpers while
+ * preserving surrounding conversation cleanly.
+ */
+function stripSponsorAdReads(text, { enabled = true } = {}) {
+  const original = String(text || '');
+  if (!enabled || !original) {
+    return { text: original, removedCount: 0, removedChars: 0 };
+  }
+
+  let working = original;
+  let removedCount = 0;
+  let removedChars = 0;
+
+  // 1. Strip standard JRE opening bumper if present near the start
+  const bumperRe = /^(?:>>\s*)?joe\s+rogan\s+podcast\s+check\s+it\s+out[\s\S]{0,160}?all\s+day\b[.,!?\s]*/i;
+  const bumperMatch = working.match(bumperRe);
+  if (bumperMatch) {
+    removedChars += bumperMatch[0].length;
+    removedCount++;
+    working = working.slice(bumperMatch[0].length).replace(/^\s+/, '');
+  }
+
+  // Closing anchors that reliably terminate a podcast sponsor read
+  const AD_END_ANCHOR_RE = new RegExp(
+    [
+      'network\\s+management\\s+details',
+      'money[\\s-]*back\\s+guarantee(?:\\s+that\'?s\\s+\\S+(?:\\s+(?:promo\\s+|offer\\s+)?code\\s+[a-z0-9_-]+)?)?',
+      'terms\\s+apply(?:\\s+see\\s+\\S+(?:\\s+for\\s+plan\\s+features(?:\\s+and\\s+network\\s+management\\s+details)?)?)?',
+      'while\\s+supplies\\s+last',
+      'first\\s+purchase\\s+of\\s+a\\s+website\\s+or\\s+domain',
+      '(?:use\\s+(?:the\\s+)?)?(?:promo|offer|discount)\\s+code\\s+[a-z0-9_-]+(?:\\s+(?:to\\s+(?:save|get)\\s+[^\\n]{0,70}?(?:domain|off|trial|guarantee|plan|glasses)|\\$\\d+\\s+a\\s+month[^\\n]{0,80}?details))?',
+      '(?:go\\s+to|head\\s+to|visit|that\'?s)\\s+[a-z0-9.-]+\\.(?:com|io|co|org|ai)(?:\\/[a-z0-9_-]+)?(?:\\s+(?:and\\s+)?(?:use\\s+)?(?:the\\s+)?(?:promo\\s+|offer\\s+)?code\\s+[a-z0-9_-]+)?',
+      'code\\s+rogan\\b'
+    ].join('|'),
+    'gi'
+  );
+
+  // 2. Explicit "This episode is brought to you by ..." / "We're also brought to you by ..." blocks
+  const EXPLICIT_AD_START_RE =
+    /(?:this|today'?s)\s+(?:episode|podcast|show)\s+is\s+(?:brought\s+to\s+you|sponsored)\s+by\b|we'?re\s+also\s+brought\s+to\s+you\s+by\b/gi;
+
+  const stripExplicitAdsInBlock = (block) => {
+    let out = block;
+    let safety = 0;
+    while (safety < 8) {
+      safety++;
+      EXPLICIT_AD_START_RE.lastIndex = 0;
+      const startMatch = EXPLICIT_AD_START_RE.exec(out);
+      if (!startMatch) break;
+
+      const startIdx = startMatch.index;
+      const windowSlice = out.slice(startIdx, startIdx + 1450);
+
+      let lastEnd = -1;
+      AD_END_ANCHOR_RE.lastIndex = 0;
+      let endMatch;
+      while ((endMatch = AD_END_ANCHOR_RE.exec(windowSlice)) !== null) {
+        lastEnd = endMatch.index + endMatch[0].length;
+      }
+
+      if (lastEnd !== -1 && lastEnd >= 45) {
+        // Consume trailing punctuation/spaces cleanly
+        let cutEnd = startIdx + lastEnd;
+        while (cutEnd < out.length && /[.,!?\s]/.test(out[cutEnd])) cutEnd++;
+        removedChars += cutEnd - startIdx;
+        removedCount++;
+        out = (out.slice(0, startIdx).trimEnd() + ' ' + out.slice(cutEnd).trimStart()).trim();
+      } else if (
+        out.length - startIdx <= 900 &&
+        /(?:\.com\/|%\s*off|promo\s+code|offer\s+code|free\s+trial|money[\s-]*back)/i.test(windowSlice)
+      ) {
+        removedChars += out.length - startIdx;
+        removedCount++;
+        out = out.slice(0, startIdx).trimEnd();
+      } else {
+        // Avoid stripping genuine conversation if no commercial closing anchor exists
+        break;
+      }
+    }
+    return out;
+  };
+
+  // 3. Unprefixed mid-roll ad reads containing unmistakable legal/promo boilerplate
+  //    (e.g., Visible Wireless: "T the season ... Visible wireless ... promo code ... terms apply ... network management details")
+  const HARD_BOILERPLATE_END_RE =
+    /(?:terms\s+apply\s+see\s+[a-z0-9.-]+\.com(?:[^.\n]{0,90}network\s+management\s+details)?|for\s+plan\s+features\s+and\s+network\s+management\s+details|backed\s+by\s+a\s+\d+[\s-]*day\s+money[\s-]*back\s+guarantee(?:\s+that'?s\s+\S+(?:\s+code\s+\S+)?)?)/gi;
+
+  const stripUnprefixedAdsInBlock = (block) => {
+    let out = block;
+    let safety = 0;
+    while (safety < 4) {
+      safety++;
+      HARD_BOILERPLATE_END_RE.lastIndex = 0;
+      const m = HARD_BOILERPLATE_END_RE.exec(out);
+      if (!m) break;
+
+      const endIdx = m.index + m[0].length;
+      const lookbackStart = Math.max(0, m.index - 850);
+      const preSlice = out.slice(lookbackStart, endIdx);
+
+      // Require a strong secondary commercial signal inside the lookback window
+      if (!/(?:promo\s+code|offer\s+code|\$\d+\s+a\s+month|\d+%\s*off|unlimited\s+5g|wireless|free\s+trial|\.com\/)/i.test(preSlice)) {
+        break;
+      }
+
+      // Snap start backwards to a clear ad-opener cue or sentence boundary within the lookback window
+      let adStart = lookbackStart;
+      const openerMatch = preSlice.match(
+        /(?:(?:^|[.!?]["'”’]?\s+|\s+)(?:t\s+the\s+season|tis\s+the\s+season|switch\s+today|if\s+you'?ve\s+been\s+thinking|most\s+electrolyte|every\s+week\s+there'?s|so\s+you'?ve\s+been\s+thinking))/i
+      );
+      if (openerMatch && openerMatch.index !== undefined) {
+        const leadingPunc = openerMatch[0].match(/^(?:[.!?]["'”’]?\s+|\s+)/);
+        adStart = lookbackStart + openerMatch.index + (leadingPunc ? leadingPunc[0].length : 0);
+      } else {
+        const sentenceMatches = [...preSlice.slice(0, Math.max(0, preSlice.length - m[0].length - 120)).matchAll(/[.!?]\s+/g)];
+        if (sentenceMatches.length > 0) {
+          const earliest = sentenceMatches[0];
+          adStart = lookbackStart + earliest.index + earliest[0].length;
+        }
+      }
+
+      let cutEnd = endIdx;
+      while (cutEnd < out.length && /[.,!?\s]/.test(out[cutEnd])) cutEnd++;
+      removedChars += cutEnd - adStart;
+      removedCount++;
+      out = (out.slice(0, adStart).trimEnd() + ' ' + out.slice(cutEnd).trimStart()).trim();
+    }
+    return out;
+  };
+
+  // Process paragraph-by-paragraph (preserving `>> ` speaker-turn structure)
+  const blocks = working.split(/\n\n+/);
+  const cleanedBlocks = [];
+  for (const blk of blocks) {
+    const hadChevron = /^>>\s+/.test(blk);
+    const body = hadChevron ? blk.replace(/^>>\s+/, '') : blk;
+    let nextBody = stripExplicitAdsInBlock(body);
+    nextBody = stripUnprefixedAdsInBlock(nextBody);
+    nextBody = nextBody.replace(/\s+/g, ' ').trim();
+    if (!nextBody) continue;
+    cleanedBlocks.push(hadChevron ? `>> ${nextBody}` : nextBody);
+  }
+
+  const finalText = blocks.length > 1
+    ? cleanedBlocks.join('\n\n').trim()
+    : cleanedBlocks.join(' ').trim();
+
+  return { text: finalText, removedCount, removedChars };
+}
+
+/**
+ * Splits a long transcript/article into N sequential, non-overlapping slices,
+ * snapping boundaries cleanly to `\n\n>> ` speaker turns, paragraph breaks, or sentences.
+ * Shared identically by grow-verse-profile.js (--slices=N) and generate-links9.js (--slice=K/N).
+ */
+function splitTextIntoSlices(text, totalSlices = 1) {
+  const clean = String(text || '').trim();
+  const n = Math.max(1, Math.floor(Number(totalSlices) || 1));
+  if (n === 1 || clean.length < 2500) {
+    return [clean];
+  }
+
+  const snapBoundary = (targetPos, minPos, maxPos) => {
+    const lo = Math.max(minPos, targetPos - 1800);
+    const hi = Math.min(maxPos, targetPos + 1800);
+    const windowStr = clean.slice(lo, hi);
+
+    const findNearest = (re, offsetAdjust = 0) => {
+      let bestPos = -1;
+      let bestDist = Infinity;
+      for (const m of windowStr.matchAll(re)) {
+        const candidate = lo + m.index + offsetAdjust;
+        if (candidate <= minPos || candidate >= maxPos) continue;
+        const dist = Math.abs(candidate - targetPos);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestPos = candidate;
+        }
+      }
+      return bestPos;
+    };
+
+    // 1. Prefer speaker-transition boundary (`\n\n>> `)
+    const turnPos = findNearest(/\n\n>> /g, 2);
+    if (turnPos !== -1) return turnPos;
+
+    // 2. Fallback to paragraph break (`\n\n`)
+    const paraPos = findNearest(/\n\n/g, 2);
+    if (paraPos !== -1) return paraPos;
+
+    // 3. Fallback to sentence boundary
+    const sentPos = findNearest(/[.!?]\s+/g, 2);
+    if (sentPos !== -1) return sentPos;
+
+    // 4. Fallback to whitespace
+    const spaceIdx = clean.indexOf(' ', targetPos);
+    return spaceIdx !== -1 && spaceIdx < maxPos ? spaceIdx + 1 : targetPos;
+  };
+
+  const cuts = [0];
+  for (let i = 1; i < n; i++) {
+    const target = Math.round((i * clean.length) / n);
+    const prevCut = cuts[cuts.length - 1];
+    const minPos = prevCut + Math.max(400, Math.floor(clean.length / (n * 4)));
+    const maxPos = clean.length - Math.max(400, Math.floor(((n - i) * clean.length) / (n * 4)));
+    const cut = minPos < maxPos ? snapBoundary(target, minPos, maxPos) : target;
+    cuts.push(Math.max(prevCut + 1, Math.min(clean.length - 1, cut)));
+  }
+  cuts.push(clean.length);
+
+  const slices = [];
+  for (let i = 0; i < cuts.length - 1; i++) {
+    const piece = clean.slice(cuts[i], cuts[i + 1]).trim();
+    if (piece) slices.push(piece);
+  }
+  return slices.length > 0 ? slices : [clean];
+}
+
+function parseSliceSpec(rawSpec) {
+  if (!rawSpec) return null;
+  const m = String(rawSpec).trim().match(/^(\d+)\s*(?:\/|of|:|-)\s*(\d+)$/i);
+  if (!m) return null;
+  const part = parseInt(m[1], 10);
+  const total = parseInt(m[2], 10);
+  if (!Number.isFinite(part) || !Number.isFinite(total) || total < 1 || part < 1 || part > total) {
+    return null;
+  }
+  return { part, total };
+}
+
 // --- Versification Engine Branch ---
 
 async function fetchSubstackPostDirect(rawUrl) {
@@ -1601,7 +1833,9 @@ async function runVersificationMode(
     maxSampleChars = 28000,
     targetSpeaker = '',
     fromEnsembleSlug = '',
-    excludedSpeakers = []
+    excludedSpeakers = [],
+    sliceSpec = null,
+    keepAds = false
   } = options;
   const outputLangName = resolveOutputLanguage(outputLangCode);
   console.log(`\n🚀 Entering Versification Mode for URL: ${url}`);
@@ -1659,6 +1893,15 @@ async function runVersificationMode(
     if (!fullText) {
       console.log(`  ⚠️ No VTT subtitles found; falling back to local Whisper audio transcription...`);
       fullText = await extractAndAnalyzeAudio(targetFetchUrl, 600);
+    }
+
+    if (fullText) {
+      const adStrip = stripSponsorAdReads(fullText, { enabled: !keepAds });
+      fullText = adStrip.text;
+      if (adStrip.removedCount > 0) {
+        speakerTurnCount = countSpeakerTurns(fullText);
+        console.log(`  🧹 Stripped ${adStrip.removedCount} podcast sponsor/bumper block(s) (~${adStrip.removedChars} chars removed).`);
+      }
     }
 
     const turnTag = speakerTurnCount > 0 ? `, ${speakerTurnCount} >> turns` : '';
@@ -1847,15 +2090,37 @@ async function runVersificationMode(
     : '';
 
   let payloadForChunking = fullText;
-  let usedWindowSampling = false;
-  if (sampleWindows && fullText.length > maxSampleChars) {
-    const winRes = sampleTranscriptWindows(fullText, maxSampleChars);
-    payloadForChunking = winRes.sampled;
-    usedWindowSampling = winRes.wasSampled;
-    console.log(`📐 --sample-windows active: sampled Opening / Middle / Closing windows (${fullText.length} -> ${payloadForChunking.length} chars).`);
+  let activeSliceInfo = null;
+  if (sliceSpec) {
+    const allSlices = splitTextIntoSlices(fullText, sliceSpec.total);
+    const chosenIdx = Math.min(sliceSpec.part, allSlices.length) - 1;
+    payloadForChunking = allSlices[chosenIdx];
+    activeSliceInfo = {
+      part: chosenIdx + 1,
+      total: allSlices.length,
+      pctStart: Math.round((chosenIdx * 100) / allSlices.length),
+      pctEnd: Math.round(((chosenIdx + 1) * 100) / allSlices.length),
+      charLength: payloadForChunking.length
+    };
+    console.log(
+      `✂️  --slice=${activeSliceInfo.part}/${activeSliceInfo.total} active: selected Act ${activeSliceInfo.part} of ${activeSliceInfo.total} (~${activeSliceInfo.pctStart}%–${activeSliceInfo.pctEnd}%, ${payloadForChunking.length} of ${fullText.length} chars).`
+    );
   }
 
-  console.log(`Extracted text payload length: ${payloadForChunking.length} characters${usedWindowSampling ? ` (sampled from ${fullText.length})` : ''}. Fracturing into stanzas...`);
+  let usedWindowSampling = false;
+  if (sampleWindows && payloadForChunking.length > maxSampleChars) {
+    const preLen = payloadForChunking.length;
+    const winRes = sampleTranscriptWindows(payloadForChunking, maxSampleChars);
+    payloadForChunking = winRes.sampled;
+    usedWindowSampling = winRes.wasSampled;
+    console.log(`📐 --sample-windows active: sampled Opening / Middle / Closing windows (${preLen} -> ${payloadForChunking.length} chars).`);
+  }
+
+  const sliceContextBlock = activeSliceInfo
+    ? `\n### ACT / SLICE SCOPE (Act ${activeSliceInfo.part} of ${activeSliceInfo.total} — ~${activeSliceInfo.pctStart}%–${activeSliceInfo.pctEnd}% of full interview)\n- This payload is Act ${activeSliceInfo.part} of a ${activeSliceInfo.total}-part division of a long conversation. Shape it into a cohesive, self-contained poetic movement with a crisp opening hook and a decisive closing cadence.`
+    : '';
+
+  console.log(`Extracted text payload length: ${payloadForChunking.length} characters${usedWindowSampling || activeSliceInfo ? ` (from ${fullText.length} total)` : ''}. Fracturing into stanzas...`);
   const chunks = chunkTextSmart(payloadForChunking, 20000);
   let activePoemBody = '';
 
@@ -1887,17 +2152,17 @@ async function runVersificationMode(
 - **Target Form & Meter:** ${activeGenreInfo.meterAndStanza}${secondaryOverrideNote}
 - **Ironic & Rhetorical Posture:** ${authorProfile.stylisticInvariants?.ironicTemperature}
 - **Opening/Closing Cadence:** ${authorProfile.stylisticInvariants?.openingAndClosingMoves}${exemplarsBlock}
-- **Strict Anti-Patterns (Forbidden):** ${(authorProfile.antiPatterns || []).join('; ')}${lensDirective}${ensembleFormatRules}${castDynamicsBlock}${speakerIsolationBlock}${episodeContextBlock}
+- **Strict Anti-Patterns (Forbidden):** ${(authorProfile.antiPatterns || []).join('; ')}${lensDirective}${ensembleFormatRules}${castDynamicsBlock}${speakerIsolationBlock}${episodeContextBlock}${sliceContextBlock}
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw text poem stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
 - Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").${languageLockBlock}`
       : isEnsembleMode
       ? `You are a master dramatic satirist and verse playwright. Adapt this multi-speaker discussion into a brisk, witty Restoration salon dialogue in strict rhymed metrical verse (heroic or tetrameter couplets, AABB).
-Guidelines:${ensembleFormatRules}${castDynamicsBlock}${episodeContextBlock}
+Guidelines:${ensembleFormatRules}${castDynamicsBlock}${episodeContextBlock}${sliceContextBlock}
 - Preserve the distinct personalities, arguments, interruptions, and humorous friction among the speakers.
 - Adhere strictly to clean rhyme and rhythmic swing; avoid loose slant rhymes or unrhymed prose script lines.
 - Do not add intro summaries, conversational remarks, or markdown code fences. Output the raw verse dialogue stanzas (and the Visual Scene Prompts section when requested on the final chunk) only.
 - Place every individual metrical line on its own separate vertical line (never join two lines on the same line with "|" or "/").${languageLockBlock}`
-      : `You are an elite traditional poet. Adapt this text segment into high-quality, deeply insightful, truthful, and humorous traditional rhymed and metrical verse.${speakerIsolationBlock}${episodeContextBlock}
+      : `You are an elite traditional poet. Adapt this text segment into high-quality, deeply insightful, truthful, and humorous traditional rhymed and metrical verse.${speakerIsolationBlock}${episodeContextBlock}${sliceContextBlock}
 Guidelines:
 - Arrange layout into distinct, coherent stanzas.
 - Adhere strictly to traditional rhyme schemes (e.g. AABB or ABAB) and rhythm (e.g. flawless iambic pentameter or ballad meter). Avoid loose slant rhymes.
@@ -2082,9 +2347,10 @@ if (!activePoemBody.trim()) {
     ...(authorProfile ? [authorProfile.authorSlug, genreKeySlug] : ["versification"])
   ];
 
+const sliceTitleSuffix = activeSliceInfo ? ` (Act ${activeSliceInfo.part}/${activeSliceInfo.total})` : '';
 const frontMatter = [
  "---",
- `title: ${JSON.stringify(`Verse: ${title}`)}`,
+ `title: ${JSON.stringify(`Verse: ${title}${sliceTitleSuffix}`)}`,
  `date: "${timestamp}"`,
  `pubDate: "${timestamp.split('T')[0]}"`,
  `author: ${JSON.stringify(authorDisplay)}`,
@@ -2101,25 +2367,28 @@ const frontMatter = [
    : []),
  ...(isEnsembleMode ? [`profile_mode: "ensemble"`] : []),
  ...(speakerIsolation.active ? [`target_speaker: ${JSON.stringify(speakerIsolation.targetSpeaker)}`] : []),
+ ...(activeSliceInfo ? [`verse_slice: "${activeSliceInfo.part}/${activeSliceInfo.total}"`] : []),
  ...(outputLangCode ? [`output_language: ${JSON.stringify(outputLangCode)}`] : []),
  "---"
 ].join('\n');
 
 const langBannerPart = outputLangName ? ` • **Output Language:** \`${outputLangName}\`` : '';
 const targetSpeakerBannerPart = speakerIsolation.active ? ` • **Isolated Speaker:** \`${speakerIsolation.targetSpeaker}\`` : '';
+const sliceBannerPart = activeSliceInfo ? ` • **Act / Slice:** \`${activeSliceInfo.part}/${activeSliceInfo.total}\` (~${activeSliceInfo.pctStart}%–${activeSliceInfo.pctEnd}%)` : '';
 const castBannerLine = isEnsembleMode && activeCastRoster.length > 0
  ? `> **Ensemble Cast:** ${activeCastRoster.join(' • ')}  \n`
  : '';
 const profileBanner = authorProfile
- ? `> **${isEnsembleMode ? 'Ensemble Verse Persona' : 'Prosodic Alter-Ego'}:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n${castBannerLine}> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\`${targetSpeakerBannerPart}${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
+ ? `> **${isEnsembleMode ? 'Ensemble Verse Persona' : 'Prosodic Alter-Ego'}:** *${authorProfile.authorName}* (Profile Iteration #${authorProfile.readingsCount})  \n${castBannerLine}> **Matched Form:** \`${activeGenreInfo?.formLabel}\` — *${activeGenreInfo?.meterAndStanza}*  \n> **Inference Engine:** \`${engineLabel}\`${targetSpeakerBannerPart}${sliceBannerPart}${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
  : isEnsembleMode
- ? `> **Ensemble Dialogue Mode:** *Restoration Salon Verse*  \n${castBannerLine}> **Inference Engine:** \`${engineLabel}\`${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
+ ? `> **Ensemble Dialogue Mode:** *Restoration Salon Verse*  \n${castBannerLine}> **Inference Engine:** \`${engineLabel}\`${sliceBannerPart}${langBannerPart} • **Source:** [${targetFetchUrl}](${targetFetchUrl})\n\n`
  : `[${JSON.stringify(targetFetchUrl)}](${JSON.stringify(targetFetchUrl)})\n\n`;
 
  
 
-const wordCount = fullText.trim().split(/\s+/).filter(Boolean).length;
-  const safeRawText = fullText.replace(/```/g, "'''").trim();
+const drawerText = activeSliceInfo ? payloadForChunking : fullText;
+  const wordCount = drawerText.trim().split(/\s+/).filter(Boolean).length;
+  const safeRawText = drawerText.replace(/```/g, "'''").trim();
 
   const debugSourceSection = [
     "",
@@ -2127,11 +2396,11 @@ const wordCount = fullText.trim().split(/\s+/).filter(Boolean).length;
     "---",
     "",
     `<details class="scrape-debug-drawer" style="margin-top: 1.25rem; border: 1px solid rgba(128,128,128,0.3); border-radius: 8px; padding: 0.6rem 1rem;">`,
-    `<summary style="cursor: pointer; font-size: 0.85rem; font-family: monospace; opacity: 0.8;">🔎 Pipeline & Extracted Source Text (${scrapeMethod} • ${wordCount} words • ${fullText.length} chars • ${chunks.length} chunk${chunks.length === 1 ? '' : 's'})</summary>`,
+    `<summary style="cursor: pointer; font-size: 0.85rem; font-family: monospace; opacity: 0.8;">🔎 Pipeline & Extracted Source Text (${scrapeMethod}${activeSliceInfo ? ` • Act ${activeSliceInfo.part}/${activeSliceInfo.total}` : ''} • ${wordCount} words • ${drawerText.length} chars • ${chunks.length} chunk${chunks.length === 1 ? '' : 's'})</summary>`,
     "",
     `- **Source URL:** ${targetFetchUrl}`,
     `- **Extraction Method:** \`${scrapeMethod}\``,
-    `- **Extracted Payload:** ${wordCount} words (${fullText.length} characters across ${chunks.length} context block${chunks.length === 1 ? '' : 's'})`,
+    `- **Extracted Payload:** ${wordCount} words (${drawerText.length} characters${activeSliceInfo ? ` in Act ${activeSliceInfo.part}/${activeSliceInfo.total} of ${fullText.length} total` : ''} across ${chunks.length} context block${chunks.length === 1 ? '' : 's'})`,
     `- **Versification Engine:** \`${engineLabel}\`${authorProfile ? ` • **Profile:** \`${authorProfile.authorSlug}\` (Reading #${authorProfile.readingsCount})` : ''}${speakerIsolation.active ? ` • **Isolated Speaker:** \`${speakerIsolation.targetSpeaker}\`` : ''}${outputLangCode ? ` • **Language Lock:** \`${outputLangName} (${outputLangCode})\`` : ''}`,
     "",
     "```text",
@@ -2143,7 +2412,8 @@ const wordCount = fullText.trim().split(/\s+/).filter(Boolean).length;
   const finalMarkdownOutput = `${frontMatter}\n\n${profileBanner}${activePoemBody}${debugSourceSection}${visualPromptsSection}`;
   const urlSlug = url.replace(/https?:\/\/(www\.)?/, '').replace(/[^a-z0-9]/gi, '-').toLowerCase().substring(0, 25);
   const prefixSlug = authorProfile ? `verse-${authorProfile.authorSlug}` : `verse`;
-  const fileTarget = path.join(OUTPUT_DIR, `${prefixSlug}-${urlSlug}-${safeTimestamp}.md`);
+  const sliceFileTag = activeSliceInfo ? `-s${activeSliceInfo.part}of${activeSliceInfo.total}` : '';
+  const fileTarget = path.join(OUTPUT_DIR, `${prefixSlug}-${urlSlug}${sliceFileTag}-${safeTimestamp}.md`);
 
   await fs.mkdir(OUTPUT_DIR, { recursive: true });
   await fs.writeFile(fileTarget, finalMarkdownOutput + '\n');
@@ -2243,7 +2513,7 @@ async function main() {
 
     const urlArg = process.argv.find(a => a.startsWith('--url='))?.substring(6);
     if (urlArg) {
-      // Default to shared registry DEFAULT_GEMINI_MODEL (gemini-4-hydrogen) for --url= versification mode
+      // Default to shared registry DEFAULT_GEMINI_MODEL (gemini-helium) for --url= versification mode
       // (Standard bookmark batch mode below still uses DEFAULT_MODEL = "grok-4.7")
       const resolvedModel = resolveModelFromArgs(process.argv.slice(2), DEFAULT_GEMINI_MODEL);
       const profileSlug = process.argv.find(a => a.startsWith('--profile='))?.split('=')[1]?.trim() || null;
@@ -2263,6 +2533,13 @@ async function main() {
         process.argv.find(a => a.startsWith('--interviewers='))?.split('=').slice(1).join('=').trim() ||
         '';
       const excludedSpeakers = rawExclArg ? rawExclArg.split(',').map(s => s.trim()).filter(Boolean) : [];
+      const rawSliceArg = process.argv.find(a => a.startsWith('--slice='))?.split('=').slice(1).join('=').trim() || '';
+      const sliceSpec = rawSliceArg ? parseSliceSpec(rawSliceArg) : null;
+      if (rawSliceArg && !sliceSpec) {
+        console.error(`❌ Invalid --slice format "${rawSliceArg}". Expected --slice=K/N (e.g., --slice=2/4 or --slice=5/5).`);
+        process.exit(1);
+      }
+      const keepAds = process.argv.includes('--keep-ads');
       await runVersificationMode(urlArg, resolvedModel.id, profileSlug, useCriticalLens, useSecondaryForm, outputLangCode, {
         forceEnsemble,
         explicitCast,
@@ -2270,7 +2547,9 @@ async function main() {
         maxSampleChars,
         targetSpeaker,
         fromEnsembleSlug,
-        excludedSpeakers
+        excludedSpeakers,
+        sliceSpec,
+        keepAds
       });
       return;
     }

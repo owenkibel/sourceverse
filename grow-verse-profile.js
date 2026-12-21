@@ -48,6 +48,10 @@ const backfillMusic = args.includes('--backfill-music');
 const noWhisper = args.includes('--no-whisper');
 const noFollowYouTube = args.includes('--no-follow-youtube');
 const noYtContext = args.includes('--no-yt-context');
+const keepAds = args.includes('--keep-ads');
+const slicesArg = args.find(a => a.startsWith('--slices='))?.split('=')[1];
+const slicesCount = Math.max(1, Math.min(12, parseInt(slicesArg || '1', 10) || 1));
+const holdoutLast = args.includes('--holdout-last');
 const maxAudioSeconds = Math.max(
   30,
   parseInt(args.find(a => a.startsWith('--max-audio-sec='))?.split('=')[1] || '600', 10) || 600
@@ -494,6 +498,226 @@ function sampleTranscriptWindows(text, maxChars = 28000) {
   return { sampled, wasSampled: true };
 }
 
+/**
+ * Strips host-read podcast sponsor blocks (e.g., JRE mid-roll ads for BioOptimizers,
+ * Visible, Armra, Squarespace, ZipRecruiter) and standard show intro bumpers while
+ * preserving surrounding conversation cleanly.
+ */
+function stripSponsorAdReads(text, { enabled = true } = {}) {
+  const original = String(text || '');
+  if (!enabled || !original) {
+    return { text: original, removedCount: 0, removedChars: 0 };
+  }
+
+  let working = original;
+  let removedCount = 0;
+  let removedChars = 0;
+
+  // 1. Strip standard JRE opening bumper if present near the start
+  const bumperRe = /^(?:>>\s*)?joe\s+rogan\s+podcast\s+check\s+it\s+out[\s\S]{0,160}?all\s+day\b[.,!?\s]*/i;
+  const bumperMatch = working.match(bumperRe);
+  if (bumperMatch) {
+    removedChars += bumperMatch[0].length;
+    removedCount++;
+    working = working.slice(bumperMatch[0].length).replace(/^\s+/, '');
+  }
+
+  // Closing anchors that reliably terminate a podcast sponsor read
+  const AD_END_ANCHOR_RE = new RegExp(
+    [
+      'network\\s+management\\s+details',
+      'money[\\s-]*back\\s+guarantee(?:\\s+that\'?s\\s+\\S+(?:\\s+(?:promo\\s+|offer\\s+)?code\\s+[a-z0-9_-]+)?)?',
+      'terms\\s+apply(?:\\s+see\\s+\\S+(?:\\s+for\\s+plan\\s+features(?:\\s+and\\s+network\\s+management\\s+details)?)?)?',
+      'while\\s+supplies\\s+last',
+      'first\\s+purchase\\s+of\\s+a\\s+website\\s+or\\s+domain',
+      '(?:use\\s+(?:the\\s+)?)?(?:promo|offer|discount)\\s+code\\s+[a-z0-9_-]+(?:\\s+(?:to\\s+(?:save|get)\\s+[^\\n]{0,70}?(?:domain|off|trial|guarantee|plan|glasses)|\\$\\d+\\s+a\\s+month[^\\n]{0,80}?details))?',
+      '(?:go\\s+to|head\\s+to|visit|that\'?s)\\s+[a-z0-9.-]+\\.(?:com|io|co|org|ai)(?:\\/[a-z0-9_-]+)?(?:\\s+(?:and\\s+)?(?:use\\s+)?(?:the\\s+)?(?:promo\\s+|offer\\s+)?code\\s+[a-z0-9_-]+)?',
+      'code\\s+rogan\\b'
+    ].join('|'),
+    'gi'
+  );
+
+  // 2. Explicit "This episode is brought to you by ..." / "We're also brought to you by ..." blocks
+  const EXPLICIT_AD_START_RE =
+    /(?:this|today'?s)\s+(?:episode|podcast|show)\s+is\s+(?:brought\s+to\s+you|sponsored)\s+by\b|we'?re\s+also\s+brought\s+to\s+you\s+by\b/gi;
+
+  const stripExplicitAdsInBlock = (block) => {
+    let out = block;
+    let safety = 0;
+    while (safety < 8) {
+      safety++;
+      EXPLICIT_AD_START_RE.lastIndex = 0;
+      const startMatch = EXPLICIT_AD_START_RE.exec(out);
+      if (!startMatch) break;
+
+      const startIdx = startMatch.index;
+      const windowSlice = out.slice(startIdx, startIdx + 1450);
+
+      let lastEnd = -1;
+      AD_END_ANCHOR_RE.lastIndex = 0;
+      let endMatch;
+      while ((endMatch = AD_END_ANCHOR_RE.exec(windowSlice)) !== null) {
+        lastEnd = endMatch.index + endMatch[0].length;
+      }
+
+      if (lastEnd !== -1 && lastEnd >= 45) {
+        // Consume trailing punctuation/spaces cleanly
+        let cutEnd = startIdx + lastEnd;
+        while (cutEnd < out.length && /[.,!?\s]/.test(out[cutEnd])) cutEnd++;
+        removedChars += cutEnd - startIdx;
+        removedCount++;
+        out = (out.slice(0, startIdx).trimEnd() + ' ' + out.slice(cutEnd).trimStart()).trim();
+      } else if (
+        out.length - startIdx <= 900 &&
+        /(?:\.com\/|%\s*off|promo\s+code|offer\s+code|free\s+trial|money[\s-]*back)/i.test(windowSlice)
+      ) {
+        removedChars += out.length - startIdx;
+        removedCount++;
+        out = out.slice(0, startIdx).trimEnd();
+      } else {
+        // Avoid stripping genuine conversation if no commercial closing anchor exists
+        break;
+      }
+    }
+    return out;
+  };
+
+  // 3. Unprefixed mid-roll ad reads containing unmistakable legal/promo boilerplate
+  //    (e.g., Visible Wireless: "T the season ... Visible wireless ... promo code ... terms apply ... network management details")
+  const HARD_BOILERPLATE_END_RE =
+    /(?:terms\s+apply\s+see\s+[a-z0-9.-]+\.com(?:[^.\n]{0,90}network\s+management\s+details)?|for\s+plan\s+features\s+and\s+network\s+management\s+details|backed\s+by\s+a\s+\d+[\s-]*day\s+money[\s-]*back\s+guarantee(?:\s+that'?s\s+\S+(?:\s+code\s+\S+)?)?)/gi;
+
+  const stripUnprefixedAdsInBlock = (block) => {
+    let out = block;
+    let safety = 0;
+    while (safety < 4) {
+      safety++;
+      HARD_BOILERPLATE_END_RE.lastIndex = 0;
+      const m = HARD_BOILERPLATE_END_RE.exec(out);
+      if (!m) break;
+
+      const endIdx = m.index + m[0].length;
+      const lookbackStart = Math.max(0, m.index - 850);
+      const preSlice = out.slice(lookbackStart, endIdx);
+
+      // Require a strong secondary commercial signal inside the lookback window
+      if (!/(?:promo\s+code|offer\s+code|\$\d+\s+a\s+month|\d+%\s*off|unlimited\s+5g|wireless|free\s+trial|\.com\/)/i.test(preSlice)) {
+        break;
+      }
+
+      // Snap start backwards to a clear ad-opener cue or sentence boundary within the lookback window
+      let adStart = lookbackStart;
+      const openerMatch = preSlice.match(
+        /(?:(?:^|[.!?]["'”’]?\s+|\s+)(?:t\s+the\s+season|tis\s+the\s+season|switch\s+today|if\s+you'?ve\s+been\s+thinking|most\s+electrolyte|every\s+week\s+there'?s|so\s+you'?ve\s+been\s+thinking))/i
+      );
+      if (openerMatch && openerMatch.index !== undefined) {
+        const leadingPunc = openerMatch[0].match(/^(?:[.!?]["'”’]?\s+|\s+)/);
+        adStart = lookbackStart + openerMatch.index + (leadingPunc ? leadingPunc[0].length : 0);
+      } else {
+        const sentenceMatches = [...preSlice.slice(0, Math.max(0, preSlice.length - m[0].length - 120)).matchAll(/[.!?]\s+/g)];
+        if (sentenceMatches.length > 0) {
+          const earliest = sentenceMatches[0];
+          adStart = lookbackStart + earliest.index + earliest[0].length;
+        }
+      }
+
+      let cutEnd = endIdx;
+      while (cutEnd < out.length && /[.,!?\s]/.test(out[cutEnd])) cutEnd++;
+      removedChars += cutEnd - adStart;
+      removedCount++;
+      out = (out.slice(0, adStart).trimEnd() + ' ' + out.slice(cutEnd).trimStart()).trim();
+    }
+    return out;
+  };
+
+  // Process paragraph-by-paragraph (preserving `>> ` speaker-turn structure)
+  const blocks = working.split(/\n\n+/);
+  const cleanedBlocks = [];
+  for (const blk of blocks) {
+    const hadChevron = /^>>\s+/.test(blk);
+    const body = hadChevron ? blk.replace(/^>>\s+/, '') : blk;
+    let nextBody = stripExplicitAdsInBlock(body);
+    nextBody = stripUnprefixedAdsInBlock(nextBody);
+    nextBody = nextBody.replace(/\s+/g, ' ').trim();
+    if (!nextBody) continue;
+    cleanedBlocks.push(hadChevron ? `>> ${nextBody}` : nextBody);
+  }
+
+  const finalText = blocks.length > 1
+    ? cleanedBlocks.join('\n\n').trim()
+    : cleanedBlocks.join(' ').trim();
+
+  return { text: finalText, removedCount, removedChars };
+}
+
+/**
+ * Splits a long transcript/article into N sequential, non-overlapping slices,
+ * snapping boundaries cleanly to `\n\n>> ` speaker turns, paragraph breaks, or sentences.
+ * Shared identically by grow-verse-profile.js (--slices=N) and generate-links9.js (--slice=K/N).
+ */
+function splitTextIntoSlices(text, totalSlices = 1) {
+  const clean = String(text || '').trim();
+  const n = Math.max(1, Math.floor(Number(totalSlices) || 1));
+  if (n === 1 || clean.length < 2500) {
+    return [clean];
+  }
+
+  const snapBoundary = (targetPos, minPos, maxPos) => {
+    const lo = Math.max(minPos, targetPos - 1800);
+    const hi = Math.min(maxPos, targetPos + 1800);
+    const windowStr = clean.slice(lo, hi);
+
+    const findNearest = (re, offsetAdjust = 0) => {
+      let bestPos = -1;
+      let bestDist = Infinity;
+      for (const m of windowStr.matchAll(re)) {
+        const candidate = lo + m.index + offsetAdjust;
+        if (candidate <= minPos || candidate >= maxPos) continue;
+        const dist = Math.abs(candidate - targetPos);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestPos = candidate;
+        }
+      }
+      return bestPos;
+    };
+
+    // 1. Prefer speaker-transition boundary (`\n\n>> `)
+    const turnPos = findNearest(/\n\n>> /g, 2);
+    if (turnPos !== -1) return turnPos;
+
+    // 2. Fallback to paragraph break (`\n\n`)
+    const paraPos = findNearest(/\n\n/g, 2);
+    if (paraPos !== -1) return paraPos;
+
+    // 3. Fallback to sentence boundary
+    const sentPos = findNearest(/[.!?]\s+/g, 2);
+    if (sentPos !== -1) return sentPos;
+
+    // 4. Fallback to whitespace
+    const spaceIdx = clean.indexOf(' ', targetPos);
+    return spaceIdx !== -1 && spaceIdx < maxPos ? spaceIdx + 1 : targetPos;
+  };
+
+  const cuts = [0];
+  for (let i = 1; i < n; i++) {
+    const target = Math.round((i * clean.length) / n);
+    const prevCut = cuts[cuts.length - 1];
+    const minPos = prevCut + Math.max(400, Math.floor(clean.length / (n * 4)));
+    const maxPos = clean.length - Math.max(400, Math.floor(((n - i) * clean.length) / (n * 4)));
+    const cut = minPos < maxPos ? snapBoundary(target, minPos, maxPos) : target;
+    cuts.push(Math.max(prevCut + 1, Math.min(clean.length - 1, cut)));
+  }
+  cuts.push(clean.length);
+
+  const slices = [];
+  for (let i = 0; i < cuts.length - 1; i++) {
+    const piece = clean.slice(cuts[i], cuts[i + 1]).trim();
+    if (piece) slices.push(piece);
+  }
+  return slices.length > 0 ? slices : [clean];
+}
+
 async function extractYouTubeTranscript(url) {
   if (url.includes('music.youtube.com')) return { transcript: '', method: null };
   const videoID = getYouTubeVideoID(url);
@@ -634,6 +858,12 @@ async function fetchYouTubeTranscriptPackage(url) {
   }
 
   if (!transcript) return null;
+
+  const adStrip = stripSponsorAdReads(transcript, { enabled: !keepAds });
+  transcript = adStrip.text;
+  if (adStrip.removedCount > 0) {
+    console.log(`   🧹 Stripped ${adStrip.removedCount} podcast sponsor/bumper block(s) (~${adStrip.removedChars} chars removed).`);
+  }
 
   const words = transcript.split(/\s+/).filter(Boolean).length;
   const speakerTurnCount = countSpeakerTurns(transcript);
@@ -1449,7 +1679,8 @@ async function evolveProfileWithLLM(
   sourceUrl,
   profileMode = 'solo',
   activeCast = [],
-  speakerIsolation = null
+  speakerIsolation = null,
+  sliceMeta = null
 ) {
   const iterationNum = (existingProfile?.readingsCount || 0) + 1;
   const isEnsemble = profileMode === 'ensemble';
@@ -1489,6 +1720,10 @@ This sample is a spoken-word video transcript (${columnData.method || 'YouTube t
     : '';
 
   const isolationBlock = isolationActive ? buildSpeakerIsolationPromptBlock(speakerIsolation) : '';
+
+  const sliceNotice = sliceMeta
+    ? `=== CHRONOLOGICAL SLICE ${sliceMeta.sliceNum} OF ${sliceMeta.totalSlices} ===\nYou are reading sequential segment ${sliceMeta.sliceNum} of ${sliceMeta.totalSlices} from a long interview (spanning ~${sliceMeta.pctStart}%–${sliceMeta.pctEnd}% of the full conversation). Evolve and refine invariant stylistic habits across slices without overfitting to this segment's single topic.\n\n`
+    : '';
 
   const contextSection = ytContextHeader
     ? `=== EPISODE / VIDEO CONTEXT ===\n${ytContextHeader}\n\n`
@@ -1546,7 +1781,7 @@ ${
     : `=== INITIAL ENSEMBLE READING (NO PRIOR PROFILE YET) ===\nBuild the foundational multi-voice dramatic verse profile from scratch.`
 }
 
-${contextSection}${transcriptNotice}=== NEW EPISODE TRANSCRIPT SAMPLE (${columnData.title}) ===
+${contextSection}${sliceNotice}${transcriptNotice}=== NEW EPISODE TRANSCRIPT SAMPLE (${columnData.title}) ===
 ${sampleText}
 
 Return a valid JSON object matching this exact structure:
@@ -1649,7 +1884,7 @@ ${
     : `=== INITIAL READING (NO PRIOR PROFILE YET) ===\nBuild the foundational verse profile from scratch.`
 }
 
-${contextSection}${isolationBlock}${transcriptNotice}=== NEW ${columnData.isTranscript ? 'SPOKEN TRANSCRIPT' : 'PROSE COLUMN'} SAMPLE (${columnData.title}) ===
+${contextSection}${sliceNotice}${isolationBlock}${transcriptNotice}=== NEW ${columnData.isTranscript ? 'SPOKEN TRANSCRIPT' : 'PROSE COLUMN'} SAMPLE (${columnData.title}) ===
 ${sampleText}
 
 Return a valid JSON object matching this exact structure:
@@ -1856,12 +2091,23 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
     );
   }
 
+  const forceReread = args.includes('--force');
   const targetKey = canonicalIngestKey(targetUrl);
-  const alreadyIngested = (existingProfile?.ingestedUrls || []).some(
-    u => u === targetUrl || canonicalIngestKey(u) === targetKey
-  );
-  if (alreadyIngested && !args.includes('--force')) {
+  const existingIngested = Array.isArray(existingProfile?.ingestedUrls) ? existingProfile.ingestedUrls : [];
+  const hasFullIngest = existingIngested.some(u => !/#slice=\d+\/\d+$/i.test(u) && (u === targetUrl || canonicalIngestKey(u) === targetKey));
+  const hasAnySliceIngest = existingIngested.some(u => {
+    const m = u.match(/^(.*)#slice=\d+\/\d+$/i);
+    return m && (m[1] === targetUrl || canonicalIngestKey(m[1]) === targetKey);
+  });
+
+  if (slicesCount === 1 && hasFullIngest && !forceReread) {
     console.log(`⏭️  URL already ingested into ${authorSlug}.json (use --force to re-read): ${targetUrl}`);
+    return;
+  }
+  if (slicesCount > 1 && hasFullIngest && !hasAnySliceIngest && !forceReread) {
+    console.log(
+      `⏭️  URL was already ingested as a single reading into ${authorSlug}.json. Pass --force to re-train across --slices=${slicesCount}: ${targetUrl}`
+    );
     return;
   }
 
@@ -1879,152 +2125,235 @@ async function processSingleUrl(authorName, authorSlug, targetUrl) {
     return;
   }
 
-  const { parsed, modelUsed } = await evolveProfileWithLLM(
-    authorName,
-    existingProfile,
-    columnData,
-    targetUrl,
-    profileMode,
-    activeCast,
-    speakerIsolation
-  );
+  // Build sequential slice plan (1 slice by default, or N non-overlapping slices via --slices=N)
+  const rawSlices = slicesCount > 1 ? splitTextIntoSlices(columnData.text, slicesCount) : [columnData.text];
+  const actualTotalSlices = rawSlices.length;
+  const shouldHoldoutLast = Boolean(holdoutLast && actualTotalSlices >= 2);
+  const trainSliceCount = shouldHoldoutLast ? actualTotalSlices - 1 : actualTotalSlices;
 
-  // Absent-speaker guard: skip profile mutation if target speaker did not appear in this episode
-  if (speakerIsolation.active && parsed.targetSpeakerPresent === false) {
-    console.warn(
-      `⏭️  Target speaker "${speakerIsolation.targetSpeaker}" absent or insufficient in "${columnData.title}" — skipping profile update.`
+  if (actualTotalSlices > 1) {
+    console.log(
+      `✂️  Multi-slice training active: split ${columnData.text.length} chars into ${actualTotalSlices} sequential slice(s) (training on 1..${trainSliceCount}${
+        shouldHoldoutLast ? `; holding out Slice ${actualTotalSlices}/${actualTotalSlices} for unseen generation` : ''
+      }).`
     );
-    if (parsed.targetSpeakerNotes) {
-      console.warn(`   ℹ️  Note: ${parsed.targetSpeakerNotes}`);
-    }
-    return;
   }
 
-  // Sanitize and cap verbatim voice exemplars (6 for ensemble, 5 for solo)
-  const exemplarCap = isEnsemble ? 6 : 5;
-  const rawExemplars = Array.isArray(parsed.voiceExemplars)
-    ? parsed.voiceExemplars
-    : (existingProfile?.voiceExemplars || []);
-  const voiceExemplars = rawExemplars
-    .filter(ex => ex && typeof ex.quote === 'string' && ex.quote.trim().length > 15)
-    .slice(0, exemplarCap)
-    .map(ex => ({
-      ...(ex.speaker ? { speaker: String(ex.speaker).trim() } : {}),
-      quote: ex.quote.trim(),
-      device: String(ex.device || 'Signature cadence').trim(),
-      sourceTitle: String(ex.sourceTitle || columnData.title || '').trim()
-    }));
+  let currentProfile = existingProfile;
 
-  const readingsCount = (existingProfile?.readingsCount || 0) + 1;
-  const ingestedUrls = [...new Set([...(existingProfile?.ingestedUrls || []), targetUrl])];
-  const evolutionLog = [
-    ...(existingProfile?.evolutionLog || []),
-    {
-      reading: readingsCount,
-      timestamp: new Date().toISOString(),
-      url: targetUrl,
-      title: columnData.title,
-      extractionMethod: columnData.method || 'HTML/DOM',
-      ...(columnData.speakerTurnCount ? { speakerTurnCount: columnData.speakerTurnCount } : {}),
-      ...(speakerIsolation.active
-        ? {
-            speakerIsolation: {
-              targetSpeaker: speakerIsolation.targetSpeaker,
-              ...(speakerIsolation.fromEnsembleSlug ? { fromEnsemble: speakerIsolation.fromEnsembleSlug } : {}),
-              excludedSpeakers: speakerIsolation.negativeFilters.map(n => n.speaker)
-            }
-          }
-        : {}),
-      modelUsed,
-      genreMatched: parsed.verseGenreMatch?.primaryGenreKey,
-      secondaryGenreMatched: parsed.verseGenreMatch?.secondaryGenreKey || null,
-      deltaSummary: parsed.deltaSummary,
-      calibrationStanza: parsed.calibrationStanza
+  for (let sIdx = 0; sIdx < trainSliceCount; sIdx++) {
+    const sliceNum = sIdx + 1;
+    const isMultiSlice = actualTotalSlices > 1;
+    const sliceUrlTag = isMultiSlice ? `${targetUrl}#slice=${sliceNum}/${actualTotalSlices}` : targetUrl;
+    const sliceKeyTag = isMultiSlice ? `${targetKey}#slice=${sliceNum}/${actualTotalSlices}` : targetKey;
+
+    const sliceAlreadyIngested = (currentProfile?.ingestedUrls || []).some(u => {
+      if (u === sliceUrlTag) return true;
+      const m = u.match(/^(.*)(#slice=\d+\/\d+)$/i);
+      if (isMultiSlice && m) {
+        return `${canonicalIngestKey(m[1])}${m[2].toLowerCase()}` === sliceKeyTag.toLowerCase();
+      }
+      return !isMultiSlice && canonicalIngestKey(u) === targetKey;
+    });
+
+    if (sliceAlreadyIngested && !forceReread) {
+      console.log(`⏭️  Slice ${sliceNum}/${actualTotalSlices} already ingested into ${authorSlug}.json — skipping.`);
+      continue;
     }
-  ];
 
-  const musicalProfile = sanitizeMusicalProfile(parsed.musicalProfile, existingProfile?.musicalProfile);
+    const sliceText = rawSlices[sIdx];
+    const sliceColumnData = isMultiSlice
+      ? {
+          ...columnData,
+          title: `${columnData.title} [Slice ${sliceNum}/${actualTotalSlices}]`,
+          text: sliceText,
+          speakerTurnCount: countSpeakerTurns(sliceText)
+        }
+      : columnData;
 
-  // Sanitize ensemble fields if in ensemble mode
-  let ensembleBlock = {};
-  if (isEnsemble) {
-    const rawDynamics = Array.isArray(parsed.castDynamics)
-      ? parsed.castDynamics
-      : (existingProfile?.castDynamics || []);
-    const castDynamics = rawDynamics
-      .filter(c => c && (c.speaker || c.shortLabel))
-      .slice(0, 8)
-      .map(c => ({
-        speaker: String(c.speaker || c.shortLabel).trim(),
-        shortLabel: String(c.shortLabel || c.speaker).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
-        role: String(c.role || '').trim(),
-        verbalTics: String(c.verbalTics || '').trim(),
-        framingInstinct: String(c.framingInstinct || '').trim(),
-        frictionPairs: String(c.frictionPairs || '').trim()
+    const sliceMeta = isMultiSlice
+      ? {
+          sliceNum,
+          totalSlices: actualTotalSlices,
+          pctStart: Math.round((sIdx * 100) / actualTotalSlices),
+          pctEnd: Math.round(((sIdx + 1) * 100) / actualTotalSlices)
+        }
+      : null;
+
+    if (isMultiSlice) {
+      console.log(
+        `\n📖 [Slice ${sliceNum}/${actualTotalSlices}] Processing ~${sliceMeta.pctStart}%–${sliceMeta.pctEnd}% (${sliceText.length} chars${
+          sliceColumnData.speakerTurnCount ? `, ${sliceColumnData.speakerTurnCount} >> turns` : ''
+        })...`
+      );
+    }
+
+    const { parsed, modelUsed } = await evolveProfileWithLLM(
+      authorName,
+      currentProfile,
+      sliceColumnData,
+      targetUrl,
+      profileMode,
+      activeCast,
+      speakerIsolation,
+      sliceMeta
+    );
+
+    // Absent-speaker guard: skip profile mutation if target speaker did not appear in this slice/episode
+    if (speakerIsolation.active && parsed.targetSpeakerPresent === false) {
+      console.warn(
+        `⏭️  Target speaker "${speakerIsolation.targetSpeaker}" absent or insufficient in "${sliceColumnData.title}" — skipping profile update.`
+      );
+      if (parsed.targetSpeakerNotes) {
+        console.warn(`   ℹ️  Note: ${parsed.targetSpeakerNotes}`);
+      }
+      continue;
+    }
+
+    // Sanitize and cap verbatim voice exemplars (6 for ensemble, 5 for solo)
+    const exemplarCap = isEnsemble ? 6 : 5;
+    const rawExemplars = Array.isArray(parsed.voiceExemplars)
+      ? parsed.voiceExemplars
+      : (currentProfile?.voiceExemplars || []);
+    const voiceExemplars = rawExemplars
+      .filter(ex => ex && typeof ex.quote === 'string' && ex.quote.trim().length > 15)
+      .slice(0, exemplarCap)
+      .map(ex => ({
+        ...(ex.speaker ? { speaker: String(ex.speaker).trim() } : {}),
+        quote: ex.quote.trim(),
+        device: String(ex.device || 'Signature cadence').trim(),
+        sourceTitle: String(ex.sourceTitle || sliceColumnData.title || '').trim()
       }));
 
-    const parsedRoster = Array.isArray(parsed.castRoster)
-      ? parsed.castRoster.map(s => String(s || '').trim()).filter(Boolean)
-      : [];
-    const castRoster = [...new Set([
-      ...activeCast,
-      ...parsedRoster,
-      ...castDynamics.map(c => c.speaker)
-    ])];
+    const readingsCount = (currentProfile?.readingsCount || 0) + 1;
+    const ingestedUrls = [...new Set([...(currentProfile?.ingestedUrls || []), sliceUrlTag])];
+    const evolutionLog = [
+      ...(currentProfile?.evolutionLog || []),
+      {
+        reading: readingsCount,
+        timestamp: new Date().toISOString(),
+        url: targetUrl,
+        ...(isMultiSlice ? { slice: `${sliceNum}/${actualTotalSlices}` } : {}),
+        title: sliceColumnData.title,
+        extractionMethod: sliceColumnData.method || 'HTML/DOM',
+        ...(sliceColumnData.speakerTurnCount ? { speakerTurnCount: sliceColumnData.speakerTurnCount } : {}),
+        ...(speakerIsolation.active
+          ? {
+              speakerIsolation: {
+                targetSpeaker: speakerIsolation.targetSpeaker,
+                ...(speakerIsolation.fromEnsembleSlug ? { fromEnsemble: speakerIsolation.fromEnsembleSlug } : {}),
+                excludedSpeakers: speakerIsolation.negativeFilters.map(n => n.speaker)
+              }
+            }
+          : {}),
+        modelUsed,
+        genreMatched: parsed.verseGenreMatch?.primaryGenreKey,
+        secondaryGenreMatched: parsed.verseGenreMatch?.secondaryGenreKey || null,
+        deltaSummary: parsed.deltaSummary,
+        calibrationStanza: parsed.calibrationStanza
+      }
+    ];
 
-    ensembleBlock = {
-      profileMode: 'ensemble',
-      castRoster,
-      castDynamics,
-      chemistryArc: String(parsed.chemistryArc || existingProfile?.chemistryArc || '').trim()
+    const musicalProfile = sanitizeMusicalProfile(parsed.musicalProfile, currentProfile?.musicalProfile);
+
+    // Sanitize ensemble fields if in ensemble mode
+    let ensembleBlock = {};
+    if (isEnsemble) {
+      const rawDynamics = Array.isArray(parsed.castDynamics)
+        ? parsed.castDynamics
+        : (currentProfile?.castDynamics || []);
+      const castDynamics = rawDynamics
+        .filter(c => c && (c.speaker || c.shortLabel))
+        .slice(0, 8)
+        .map(c => ({
+          speaker: String(c.speaker || c.shortLabel).trim(),
+          shortLabel: String(c.shortLabel || c.speaker).trim().toUpperCase().replace(/[^A-Z0-9_-]/g, ''),
+          role: String(c.role || '').trim(),
+          verbalTics: String(c.verbalTics || '').trim(),
+          framingInstinct: String(c.framingInstinct || '').trim(),
+          frictionPairs: String(c.frictionPairs || '').trim()
+        }));
+
+      const parsedRoster = Array.isArray(parsed.castRoster)
+        ? parsed.castRoster.map(s => String(s || '').trim()).filter(Boolean)
+        : [];
+      const castRoster = [...new Set([
+        ...activeCast,
+        ...parsedRoster,
+        ...castDynamics.map(c => c.speaker)
+      ])];
+
+      ensembleBlock = {
+        profileMode: 'ensemble',
+        castRoster,
+        castDynamics,
+        chemistryArc: String(parsed.chemistryArc || currentProfile?.chemistryArc || '').trim()
+      };
+    } else {
+      ensembleBlock = { profileMode: 'solo' };
+    }
+
+    const updatedProfile = {
+      authorName,
+      authorSlug,
+      ...ensembleBlock,
+      readingsCount,
+      lastUpdated: new Date().toISOString(),
+      lastModelUsed: modelUsed,
+      ingestedUrls,
+      verseGenreMatch: parsed.verseGenreMatch,
+      stylisticInvariants: parsed.stylisticInvariants,
+      voiceExemplars,
+      antiPatterns: parsed.antiPatterns,
+      ...(musicalProfile ? { musicalProfile } : {}),
+      masterVersePrompt: parsed.masterVersePrompt,
+      latestCalibrationStanza: parsed.calibrationStanza,
+      evolutionLog
     };
-  } else {
-    ensembleBlock = { profileMode: 'solo' };
-  }
 
-  const updatedProfile = {
-    authorName,
-    authorSlug,
-    ...ensembleBlock,
-    readingsCount,
-    lastUpdated: new Date().toISOString(),
-    lastModelUsed: modelUsed,
-    ingestedUrls,
-    verseGenreMatch: parsed.verseGenreMatch,
-    stylisticInvariants: parsed.stylisticInvariants,
-    voiceExemplars,
-    antiPatterns: parsed.antiPatterns,
-    ...(musicalProfile ? { musicalProfile } : {}),
-    masterVersePrompt: parsed.masterVersePrompt,
-    latestCalibrationStanza: parsed.calibrationStanza,
-    evolutionLog
-  };
+    await fs.mkdir(PROFILES_DIR, { recursive: true });
+    await fs.writeFile(profilePath, JSON.stringify(updatedProfile, null, 2) + '\n', 'utf8');
+    await fs.writeFile(promptMdPath, buildProfileMarkdownReport(updatedProfile), 'utf8');
+    currentProfile = updatedProfile;
 
-  await fs.mkdir(PROFILES_DIR, { recursive: true });
-  await fs.writeFile(profilePath, JSON.stringify(updatedProfile, null, 2) + '\n', 'utf8');
-  await fs.writeFile(promptMdPath, buildProfileMarkdownReport(updatedProfile), 'utf8');
-
-  console.log(`\n======================================================================`);
-  console.log(`✅ [${authorName}] ${isEnsemble ? 'Ensemble' : 'Solo'} profile evolved to Reading #${readingsCount} [${modelUsed}]`);
-  console.log(`   🎭 Primary Genre   : ${parsed.verseGenreMatch.primaryGenreKey} (${parsed.verseGenreMatch.formLabel})`);
-  if (parsed.verseGenreMatch?.secondaryGenreKey) {
-    console.log(`   🎭 Secondary Genre : ${parsed.verseGenreMatch.secondaryGenreKey} (${parsed.verseGenreMatch.secondaryFormLabel})`);
-  }
-  console.log(`   📏 Meter Spec      : ${parsed.verseGenreMatch.meterAndStanza}`);
-  if (isEnsemble && updatedProfile.castDynamics?.length) {
-    console.log(`   🎙️  Ensemble Cast   : ${updatedProfile.castDynamics.map(c => `${c.shortLabel} (${c.role})`).join(' | ')}`);
-  }
-  if (musicalProfile) {
+    console.log(`\n======================================================================`);
     console.log(
-      `   🎵 Musical Profile : ${musicalProfile.label} | ${musicalProfile.meter} @ ${musicalProfile.tempoBpm}bpm | refStyle=${musicalProfile.refStyle} | earlyMusic=${musicalProfile.earlyMusicReady}`
+      `✅ [${authorName}] ${isEnsemble ? 'Ensemble' : 'Solo'} profile evolved to Reading #${readingsCount}${
+        isMultiSlice ? ` (Slice ${sliceNum}/${actualTotalSlices})` : ''
+      } [${modelUsed}]`
+    );
+    console.log(`   🎭 Primary Genre   : ${parsed.verseGenreMatch.primaryGenreKey} (${parsed.verseGenreMatch.formLabel})`);
+    if (parsed.verseGenreMatch?.secondaryGenreKey) {
+      console.log(`   🎭 Secondary Genre : ${parsed.verseGenreMatch.secondaryGenreKey} (${parsed.verseGenreMatch.secondaryFormLabel})`);
+    }
+    console.log(`   📏 Meter Spec      : ${parsed.verseGenreMatch.meterAndStanza}`);
+    if (isEnsemble && updatedProfile.castDynamics?.length) {
+      console.log(`   🎙️  Ensemble Cast   : ${updatedProfile.castDynamics.map(c => `${c.shortLabel} (${c.role})`).join(' | ')}`);
+    }
+    if (musicalProfile) {
+      console.log(
+        `   🎵 Musical Profile : ${musicalProfile.label} | ${musicalProfile.meter} @ ${musicalProfile.tempoBpm}bpm | refStyle=${musicalProfile.refStyle} | earlyMusic=${musicalProfile.earlyMusicReady}`
+      );
+    }
+    console.log(`   💬 Voice Exemplars : ${voiceExemplars.length} verbatim micro-excerpt(s) retained`);
+    console.log(`   🔄 Refinement      : ${parsed.deltaSummary}`);
+    console.log(`   📄 Saved JSON      : ${profilePath}`);
+    console.log(`----------------------------------------------------------------------`);
+    console.log(`📜 Calibration ${isEnsemble ? 'Dialogue' : 'Stanza'}:\n\n${parsed.calibrationStanza}`);
+    console.log(`======================================================================\n`);
+  }
+
+  if (shouldHoldoutLast) {
+    const isoFlag = speakerIsolation.active
+      ? ` --target-speaker="${speakerIsolation.targetSpeaker}"${
+          explicitExcludedSpeakers.length ? ` --interviewers="${explicitExcludedSpeakers.join(',')}"` : ''
+        }`
+      : '';
+    console.log(`🧪 Held out Slice ${actualTotalSlices}/${actualTotalSlices} for unseen generation. Test with:`);
+    console.log(
+      `   bun generate-links9.js --url="${targetUrl}" --profile=${authorSlug}${isoFlag} --slice=${actualTotalSlices}/${actualTotalSlices} --lang=en\n`
     );
   }
-  console.log(`   💬 Voice Exemplars : ${voiceExemplars.length} verbatim micro-excerpt(s) retained`);
-  console.log(`   🔄 Refinement      : ${parsed.deltaSummary}`);
-  console.log(`   📄 Saved JSON      : ${profilePath}`);
-  console.log(`----------------------------------------------------------------------`);
-  console.log(`📜 Calibration ${isEnsemble ? 'Dialogue' : 'Stanza'}:\n\n${parsed.calibrationStanza}`);
-  console.log(`======================================================================\n`);
 }
 
 async function runBackfillMusicMode() {
@@ -2110,7 +2439,8 @@ async function main() {
   Backfill Music : bun grow-verse-profile.js --backfill-music [--author="John Kennedy" | --profile=john-kennedy] [--force]
   Solo Spinoff   : bun grow-verse-profile.js --author="David Sacks" --from-ensemble=all-in-podcast --target-speaker="David Sacks" --urls-file=all-in-podcast-yt-urls.txt
   Interview Show : bun grow-verse-profile.js --author="Victor Davis Hanson" --target-speaker="Victor Davis Hanson" --interviewers="Sami Winc,Jack Fowler" --urls-file=vdh-yt-urls.txt
-  Options        : --mode=solo|ensemble | --cast="A,B,C" | --target-speaker="Name" | --from-ensemble=<slug> | --interviewers="A,B" (or --exclude-speakers="A,B") | --4-hydrogen (default) | --4-argon | --3.8-flash | --3.5-lite | --grok | --model=<id> | --genre=<KEY> | --no-horatian | --allow-paid-preview | --no-whisper | --max-audio-sec=600 | --no-follow-youtube | --no-yt-context | --force`);
+  Long Video     : bun grow-verse-profile.js --author="Helen Andrews" --target-speaker="Helen Andrews" --interviewers="Joe Rogan,Jamie Vernon" --slices=5 --holdout-last --url="https://www.youtube.com/watch?v=QE8RUq-qiZI"
+  Options        : --mode=solo|ensemble | --cast="A,B,C" | --target-speaker="Name" | --from-ensemble=<slug> | --interviewers="A,B" (or --exclude-speakers="A,B") | --slices=N | --holdout-last | --keep-ads | --helium (default) | --4-hydrogen | --4-argon | --3.8-flash | --3.5-lite | --grok | --model=<id> | --thinking=LEVEL | --genre=<KEY> | --no-horatian | --allow-paid-preview | --no-whisper | --max-audio-sec=600 | --no-follow-youtube | --no-yt-context | --force`);
     process.exit(1);
   }
 
