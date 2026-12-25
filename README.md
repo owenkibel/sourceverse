@@ -6,7 +6,7 @@ Two smaller experiments run alongside the core poetry pipeline and also publish 
 1. **Courses and prose rewrites** (`course_builder5.js` / `voice_rewrite.js`), which train analytical and craft desks from bookmarks.
 2. **Author-oriented verse rewriting** (`fetch-*-urls.js` → `grow-verse-profile.js` → `generate-links9.js --profile=` → `verse-render.js`), built around the counterfactual question: *if a given columnist wrote in formal metrical verse instead of prose, how would they write?*
 
-Scripts are numbered as they evolve (`generate-links9.js`, `vertical_thread17_5.js`). Use the highest version in the repo.
+Scripts are numbered as they evolve (`generate-links9.js`, `vertical_thread18.js`). Use the highest version in the repo. All core text pipelines share `model-registry.js`, currently defaulting Gemini calls to **`gemini-helium`** with `GEMINI_SAFETY_BLOCK_NONE`.
 
 ---
 
@@ -19,7 +19,7 @@ Scripts are numbered as they evolve (`generate-links9.js`, `vertical_thread17_5.
   generate-links9.js   → ./x and posts/                   fetch-*-urls.js  (bypass Bookmarks)
          │                                                        │  writes <author>-urls.txt
          ▼                                                        ▼
-  vertical_thread17_5.js           Epistemic Balladeer    grow-verse-profile.js → author-profiles/
+  vertical_thread18.js             Epistemic Balladeer    grow-verse-profile.js → author-profiles/
          │                         / Fifth Line (.zip)            │
          │                                │                       ▼
          │                                ▼               generate-links9.js --url=... --profile=...
@@ -32,7 +32,7 @@ Scripts are numbered as they evolve (`generate-links9.js`, `vertical_thread17_5.
                   posts/ & images/  ───────────────►  Astro site (site/)  ►  latent-verse.pages.dev
 ```
 
-Persistent thread memory lives in `cumulative_thread_model.json` (narrative arcs, hypotheses, forecast history). That file is for **threads only**. Course memory (`cumulative_course_model.json`) and evolved verse personas (`author-profiles/`) stay separate.
+Persistent thread memory uses **isolated per-provider ledgers** (narrative arcs, hypotheses, forecast history): `gemini_thread_ledger.json` is the fresh knowledge base for Gemini runs (default in `vertical_thread18.js`), `cumulative_thread_model.json` remains untouched for legacy `--grok` runs, and `local_thread_ledger.json` isolates local `llama.cpp` runs. Those files are for **threads only** — course memory (`cumulative_course_model.json`) and evolved verse personas (`author-profiles/`) stay separate.
 
 ---
 
@@ -49,42 +49,64 @@ Recent builds of **Google Chrome Unstable (`google-chrome-dev`)** no longer leav
 
 ### Ingest (`generate-links9.js`)
 
-Takes a batch of recent bookmarks (default 40; paginate with `--batch=N`) or a single `--url=`. Drops hosts with `--ignore`. X posts try the public fx/vx JSON APIs (including X Articles pinned to their canonical root URL and strict upward self-thread walking) before falling back to Playwright. YouTube URLs pull English VTT subtitles via `yt-dlp` and fall back to local `whisper.cpp` (`ggml-large-v3-turbo`) when captions are absent. Pass `--lang=en` (or any language code) to lock output verse, headings, and descriptions to a target language.
+Takes a batch of recent bookmarks (default 40; paginate with `--batch=N`) or a single `--url=`. Both bookmark batch curation and `--url=` versification use `model-registry.js` and default to **`gemini-helium`** (`DEFAULT_GEMINI_MODEL`) with `GEMINI_SAFETY_BLOCK_NONE`; switch providers at any time with `--gemini`, `--grok`, `--4-hydrogen`, `--4-argon`, `--4-neon`, `--3.8-flash`, `--3.5-lite`, `--12b`, `--e4b`, `--model=<id>`, or `--thinking=<level>`.
+
+Drops hosts with `--ignore`. X posts try the public fx/vx JSON APIs (including X Articles pinned to their canonical root URL and strict upward self-thread walking) before falling back to Playwright. YouTube URLs pull English VTT subtitles via `yt-dlp` and fall back to local `whisper.cpp` (`ggml-large-v3-turbo`) when captions are absent. Pass `--lang=en` (or any language code) to lock output verse, headings, and descriptions to a target language.
 
 ```bash
+# Default bookmark batch curation (Gemini Helium via model-registry.js)
 bun generate-links9.js --ignore music imagine
-bun generate-links9.js --batch=1 --ignore music imagine
+bun generate-links9.js --batch=1 --gemini --thinking=medium --ignore music imagine
+
+# Curate a bookmark batch or single URL with Grok 4.7
+bun generate-links9.js --grok --ignore music imagine
 bun generate-links9.js --url="https://x.com/user/status/..." --grok
 ```
 
-### Grow a thread (`vertical_thread17_5.js`)
+### Grow a thread (`vertical_thread18.js`)
 
-Reads a folder under `./x`, updates `cumulative_thread_model.json`, generates metrical verse, narrative arc, Mermaid semantic diagram, and structured forecast, then dispatches image, video, Kokoro TTS recitation, and music (`ACE-Step 1.5` or `YuE2 3B`). If Grok refuses the verse pass, the run aborts immediately rather than generating media on an empty string.
+Dual-engine, dual-ledger thread pipeline aligned with `model-registry.js`. Reads a folder under `./x`, generates metrical verse, narrative arc, Mermaid semantic diagram, and structured forecast, commits to the active provider's knowledge base, and dispatches image, video, Kokoro TTS recitation, and music (`ACE-Step 1.5` or `YuE2 3B`).
+
+- **Gemini track (default / `--gemini`):** Defaults to **`gemini-helium`** (`DEFAULT_GEMINI_MODEL`) using `GEMINI_SAFETY_BLOCK_NONE` for candid analysis and comic verse with native metrical ear, committing to its own fresh ledger **`gemini_thread_ledger.json`**.
+- **Grok track (`--grok`):** Uses **`grok-4.7`** and continues reading/writing the legacy **`cumulative_thread_model.json`** untouched. If Grok refuses the verse pass, the run aborts immediately rather than generating media on an empty string.
+- **Balladeer seeding (`--seed=` / `--idea-file=`):** Feed an exported Epistemic Balladeer `.md` file (YAML front matter is stripped automatically) or plain text paradigm file directly into a thread pass.
 
 ```bash
-# Early-music YuE2 sung cover with Krea stills and injected paradigm
-bun vertical_thread17_5.js --grok --krea --yue2 --early-music \
+# Default Gemini Helium pass (writes to gemini_thread_ledger.json)
+bun vertical_thread18.js --gemini --krea --yue2 --early-music \
+  --ref-audio=/home/owen/sourceverse/ref_audio_pool --thread=t4
+
+# Seed directly from an Epistemic Balladeer export with medium thinking depth
+bun vertical_thread18.js --gemini --thinking=medium \
+  --seed=./posts/epistemic-ballads-2026-11-27/ballad.md \
+  --krea --yue2 --ref-audio=pool --thread=t4
+
+# Legacy Grok 4.7 track (continues adding to cumulative_thread_model.json untouched)
+bun vertical_thread18.js --grok --krea --yue2 --early-music \
   --ref-audio=/home/owen/sourceverse/ref_audio_pool \
   --idea="$(cat idea.txt)" --thread=t4
 
 # Cloud image + text-to-video + custom YuE2 CFG
-bun vertical_thread17_5.js --grok --gemini-image --t2v --yue2 --yue-cfg=1.9 \
+bun vertical_thread18.js --gemini --gemini-image --t2v --yue2 --yue-cfg=1.9 \
   --ref-audio=pool --duration=128 --thread=t4
 ```
 
-### `vertical_thread17_5.js` Command Switches
+### `vertical_thread18.js` Command Switches
 
 | Flag | What it does |
 |---|---|
-| `--grok` | Use xAI (`grok-4.7`) instead of Gemini for text generation |
+| `--gemini` *(default)* | Use Gemini text generation (`DEFAULT_GEMINI_MODEL` → `gemini-helium`) with `GEMINI_SAFETY_BLOCK_NONE` and fresh ledger `gemini_thread_ledger.json` |
+| `--grok` | Use xAI (`grok-4.7`) and continue using the legacy `cumulative_thread_model.json` untouched |
+| `--helium` / `--4-hydrogen` / `--4-argon` / `--4-neon` / `--3.8-flash` / `--3.5-lite` / `--12b` / `--e4b` | Any model alias defined in `model-registry.js` (`--12b` / `--e4b` isolate into `local_thread_ledger.json`) |
+| `--model=<id>` / `--thinking=<level>` | Explicit model ID override and Gemini thinking depth (`minimal`, `low`, `medium`, `high`, `xhigh`) |
 | `--thread=t4` | Process a single `./x/t*` folder |
-| `--no-memory` | Stateless run; skips reading/writing `cumulative_thread_model.json` |
-| `--idea="..."` | Inject an explicit underlying conjecture/paradigm into the prompt |
+| `--no-memory` / `--ledger=<file>` | Stateless run (skip all ledger I/O) or override the active knowledge base JSON path |
+| `--idea="..."` / `--seed=<path>` (or `--idea-file=<path>`) | Inject an inline conjecture or seed from a file / Epistemic Balladeer `.md` export |
 | `--canonical` / `--fortune` / `--limericks` | Inject a canonical hypothesis, `fortune` proverb, or limerick frame |
 | `--krea` / `--lens` / `--qwen` / `--t2i <model>` | Local ComfyUI image engine (default: `z_turbo`) |
 | `--gemini-image` / `--grok-imagine` | Cloud image backend (Gemini Nano Banana 2 Lite or Grok Imagine) |
 | `--t2v` / `--gemini-video` | Text-to-video (instead of image-to-video) or Veo 3.1 cloud video |
-| `--yue2` (or `--yue`) / `--gemini-audio` | Use local `run_yue.js` (YuE2 3B) or Gemini audio (default: ACE-Step 1.5) |
+| `--yue2` (or `--yue`) | Use local `run_yue.js` (YuE2 3B) instead of default ACE-Step 1.5 |
 | `--ref-audio[=<file\|dir>]` | Condition music on a locked file or recursively scan `ref_audio_pool/` (up to 2 levels deep) |
 | `--early-music` | Force Early Music vocal-ballad prompt directives and `Celtic Folk, Folk` tag anchoring (auto-enabled on early-music filenames) |
 | `--yue-cfg=N` / `--cfg=N` | Override `YuE2GenerateMusic.cfg_scale` (default `1.7` in Cover mode, `1.8` in Text-to-Music) |
@@ -254,7 +276,7 @@ bun classify-slice.js --file=urls.txt
 
 A second rewriting experiment asks a different question: **if a specific columnist or essayist wrote in formal metrical verse instead of prose — preserving their understatement, cognitive posture, dry humor, and syntactic rhythm — what verse genres would they write, and how would they render an article in them?**
 
-Instead of relying on Chrome bookmarks, platform-specific and general `fetch-*-urls.js` scripts pull an author's most recent free, full-length columns directly from source outlets, feed them into `grow-verse-profile.js` to iteratively elaborate a reusable persona prompt under `author-profiles/`, rewrite target URLs via `generate-links9.js --profile=`, and illustrate the resulting verse posts with `verse-render.js`. All three downstream scripts share `model-registry.js`, defaulting Gemini calls to **`gemini-4-hydrogen`**.
+Instead of relying on Chrome bookmarks, platform-specific and general `fetch-*-urls.js` scripts pull an author's most recent free, full-length columns directly from source outlets, feed them into `grow-verse-profile.js` to iteratively elaborate a reusable persona prompt under `author-profiles/`, rewrite target URLs via `generate-links9.js --profile=`, and illustrate the resulting verse posts with `verse-render.js`. All downstream scripts share `model-registry.js`, defaulting Gemini calls to **`gemini-helium`**.
 
 ### Step A: Discover Recent Author URLs (Bypassing `Bookmarks`)
 
@@ -304,7 +326,7 @@ bun fetch-medium-urls.js avi-loeb --author="Avi Loeb" --overwrite
 On each reading, the LLM separates invariant voice from one-off anecdotes, enforces elastic acoustic scansion, and matches the author to a primary and secondary form from the 9-genre verse taxonomy (`HORATIAN_EPISTOLARY_COUPLETS`, `SWIFTIAN_HUDIBRASTIC_OCTOSYLLABICS`, `BYRONIC_OTTAVA_RIMA`, `AUDENESQUE_SOCIETY_QUATRAINS`, `KIPLINGESQUE_COPYBOOK_BALLAD`, `CHESTERTONIAN_PARADOX_CHANT`, `JUVENALIAN_DECLAMATORY_SATIRE`, `MARTIAL_PARKER_EPIGRAMS`, `DRY_COMMON_MEASURE_BALLAD`).
 
 ```bash
-# Train from a fetched URL list (defaults to gemini-4-hydrogen via model-registry.js)
+# Train from a fetched URL list (defaults to gemini-helium via model-registry.js)
 bun grow-verse-profile.js --author="Conrad Black" --urls-file=conrad-black-urls.txt
 
 # Combine free site columns and X posts into a single evolving profile
@@ -322,7 +344,7 @@ bun grow-verse-profile.js --author="Miranda Devine" \
 | `--url=<url>` / `--urls-file=<file>` | Ingest a single column or iterate through a fetched URL list |
 | `--genre=<KEY>` / `--form=<KEY>` | Lock `primaryGenreKey` to a specific form from the 9-genre taxonomy |
 | `--exclude=<KEY>` / `--no-horatian` | Exclude an already-overused genre key to keep author personas distinct |
-| `--4-hydrogen` (default) / `--4-argon` / `--3.8-flash` / `--3.5-lite` / `--grok` / `--model=<id>` | Select profile-evolution model via `model-registry.js` |
+| `--helium` (default) / `--4-hydrogen` / `--4-argon` / `--4-neon` / `--3.8-flash` / `--3.5-lite` / `--grok` / `--model=<id>` / `--thinking=<level>` | Select profile-evolution model via `model-registry.js` |
 | `--allow-paid-preview` | Allow training on a truncated Substack paywall preview (skipped by default) |
 | `--force` | Re-read a URL already recorded in `ingestedUrls` |
 
@@ -331,7 +353,7 @@ bun grow-verse-profile.js --author="Miranda Devine" \
 Passing `--url=` with `--profile=<slug>` loads `author-profiles/<slug>.json` (including its `voiceExemplars`), extracts the full source text (direct Substack `/api/v1/posts/<slug>` & Reader `p-<id>` API, X Articles pinned to their canonical root URL and strict self-threads, OGS/Playwright, or YouTube transcripts/Whisper fallback), handles multi-chunk essays without premature closing cadences, and writes `posts/verse-<slug>-<url>-<timestamp>.md` with `rendered: false`, `status: "draft_prompts"`, a collapsed scrape-debug drawer, and 3 editorial `## Visual Scene Prompts` (`Prompt 1:`–`Prompt 3:`).
 
 ```bash
-# Rewrite a held-out article in the author's primary evolved poetic form (default: gemini-4-hydrogen)
+# Rewrite a held-out article in the author's primary evolved poetic form (default: gemini-helium)
 bun generate-links9.js --url="https://..." --profile=conrad-black
 
 # Cross-lingual versification: transpose a French X Article strictly into English verse & scene prompts
@@ -356,11 +378,11 @@ bun generate-links9.js --url="https://..." --profile=avi-loeb --12b
 | `--lang=<CODE>` | Hard output language lock (e.g. `--lang=en`); keeps all stanzas and `## Visual Scene Prompts` in the target language even on foreign-language sources and records `output_language` in YAML front matter |
 | `--secondary-form` (or `--alt-form`) | Switch from the profile's primary genre to its evolved `secondaryGenreKey` |
 | `--lens` (or `--satirize`) | Cross-pollination mode: preserve the source article's facts while judging and reframing its premises through the profiled author's ironic lens |
-| `--4-hydrogen` (default) / `--4-argon` / `--3.8-flash` / `--3.5-lite` / `--grok` / `--12b` / `--e4b` / `--model=<id>` | Choose versification engine via `model-registry.js` (`--12b` and `--e4b` hit local `llama.cpp` at `localhost:8080`) |
+| `--gemini` / `--helium` (default) / `--4-hydrogen` / `--4-argon` / `--4-neon` / `--3.8-flash` / `--3.5-lite` / `--grok` / `--12b` / `--e4b` / `--model=<id>` / `--thinking=<level>` | Choose versification engine via `model-registry.js` (`--12b` and `--e4b` hit local `llama.cpp` at `localhost:8080`) |
 
 ### Step D: Illustrate Draft Verse Posts (`verse-render.js`)
 
-`verse-render.js` scans `posts/verse-*.md` (newest first) for unrendered drafts (`rendered: false`), renders each post's `Prompt 1:`–`Prompt 3:` scenes in ComfyUI (automatically generating 3 fallback scene prompts via `model-registry.js`, defaulting to `gemini-4-hydrogen`, if an older draft lacks them), mirrors images to `site/public/images/`, injects `/chroma-drift.js`, and updates front matter to `rendered: true` / `status: "rendered"`.
+`verse-render.js` scans `posts/verse-*.md` (newest first) for unrendered drafts (`rendered: false`), renders each post's `Prompt 1:`–`Prompt 3:` scenes in ComfyUI (automatically generating 3 fallback scene prompts via `model-registry.js`, defaulting to `gemini-helium`, if an older draft lacks them), mirrors images to `site/public/images/`, injects `/chroma-drift.js`, and updates front matter to `rendered: true` / `status: "rendered"`.
 
 ```bash
 # Render up to 3 latest unrendered verse posts with Krea-2 Turbo
@@ -377,7 +399,7 @@ bun verse-render.js --lens --profile=conrad-black --images=2
 | `--file=<filename.md>` / `--profile=<slug>` | Restrict rendering to one file or posts matching `verse-<slug>*` |
 | `--images=3` | Number of scene prompts to render per post (default: `3`) |
 | `--limit=N` / `--latest N` | Max number of posts to process in one run |
-| `--model=<id>` / `--4-argon` / `--3.8-flash` / `--3.5-lite` | Override the fallback scene-prompt model (default: `gemini-4-hydrogen`) |
+| `--model=<id>` / `--4-hydrogen` / `--4-argon` / `--4-neon` / `--3.8-flash` / `--3.5-lite` | Override the fallback scene-prompt model (default: `gemini-helium`) |
 | `--force` | Re-render posts already marked `rendered: true` |
 
 ---
@@ -404,10 +426,12 @@ The Astro blog lives in `site/`. Generated Markdown in `posts/` is what [Latent 
 
 | Path | Used by |
 |---|---|
-| `cumulative_thread_model.json` | `generate-links` / `vertical_thread` |
+| `gemini_thread_ledger.json` | `vertical_thread18.js` (default Gemini track — fresh knowledge base) |
+| `cumulative_thread_model.json` | `vertical_thread18.js --grok` (legacy Grok knowledge base, kept untouched for Grok) |
+| `local_thread_ledger.json` | `vertical_thread18.js --12b` / `--e4b` (isolated local `llama.cpp` thread runs) |
 | `cumulative_course_model.json` | `course_builder` / `voice_rewrite` (read-only in rewrite) |
 | `author-profiles/<slug>.json` & `<slug>-prompt.md` | `grow-verse-profile.js` → `generate-links9.js --profile=` |
-| `model-registry.js` | Shared LLM defaults (`gemini-4-hydrogen` / `grok-4.7`) & CLI model flags across Experiment 2 |
+| `model-registry.js` | Shared LLM defaults (`gemini-helium` / `grok-4.7`), `GEMINI_SAFETY_BLOCK_NONE`, & CLI model flags across `vertical_thread18.js`, `generate-links9.js`, `grow-verse-profile.js`, and `verse-render.js` |
 
 Course prompts are stored as `courses/<slug>/_prompt.md` (underscore so Astro does not glob them as posts). Published prose rewrites go to `posts/` only with `--publish`.
 

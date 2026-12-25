@@ -1,5 +1,5 @@
 // model-registry.js
-// Shared declarative model registry for Sourceverse (Experiment 2 & helpers).
+// Shared declarative model registry for Sourceverse (Threads, Bookmarks, Experiment 2 & helpers).
 // Add future models as a single entry below.
 
 export const DEFAULT_GEMINI_MODEL = "gemini-helium";
@@ -18,7 +18,7 @@ export const MODEL_REGISTRY = {
   "gemini-helium": {
     provider: "gemini",
     label: "Gemini Helium",
-    flags: ["--helium", "--4-helium"],
+    flags: ["--helium", "--4-helium", "--gemini"],
     generationConfig: {
       thinkingConfig: { thinkingLevel: "low" }
     }
@@ -43,7 +43,7 @@ export const MODEL_REGISTRY = {
   "gemini-3.8-flash": {
     provider: "gemini",
     label: "Gemini 3.8 Flash",
-    flags: ["--3.8-flash", "--gemini"],
+    flags: ["--3.8-flash"],
     generationConfig: {
       temperature: 0.8,
       thinkingConfig: { thinkingLevel: "low" }
@@ -185,9 +185,17 @@ export function resolveModelFromArgs(args = process.argv.slice(2), defaultModelI
     return attachThinking(getModelSpec(args[idx + 1].trim()));
   }
 
-  // 2. Check registered flag aliases (last matching flag wins if multiple are passed)
+  // 2. Check provider switches (--gemini / --grok) and registered flag aliases (last wins)
   let matchedId = null;
   for (const arg of args) {
+    if (arg === "--gemini" || arg === "--use-gemini") {
+      matchedId = DEFAULT_GEMINI_MODEL;
+      continue;
+    }
+    if (arg === "--grok" || arg === "--use-grok") {
+      matchedId = DEFAULT_GROK_MODEL;
+      continue;
+    }
     for (const [id, spec] of Object.entries(MODEL_REGISTRY)) {
       if (Array.isArray(spec.flags) && spec.flags.includes(arg)) {
         matchedId = id;

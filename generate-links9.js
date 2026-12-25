@@ -9,7 +9,8 @@ import { firefox } from 'playwright';
 import {
   DEFAULT_GEMINI_MODEL,
   DEFAULT_GROK_MODEL,
-  resolveModelFromArgs,
+  MODEL_REGISTRY,
+  resolveThinkingLevelFromArgs,
   getModelSpec,
   callGeminiText
 } from './model-registry.js';
@@ -19,9 +20,67 @@ const execFileAsync = promisify(execFile);
 
 // --- Configuration ---
 const DEPTH = 40; // bookmarks per batch
-const DEFAULT_MODEL = DEFAULT_GROK_MODEL; 
+const DEFAULT_MODEL = DEFAULT_GROK_MODEL;
 const OUTPUT_DIR = './posts';
 const X_OUTPUT_DIR = './x';
+
+/**
+ * Resolves the active text model from CLI args via model-registry.js.
+ * Ensures explicit --gemini maps to DEFAULT_GEMINI_MODEL (currently gemini-helium)
+ * and --grok maps to DEFAULT_GROK_MODEL (grok-4.7), while supporting all registered
+ * model flags (--helium, --4-hydrogen, --4-argon, --4-neon, --3.8-flash, --3.5-lite,
+ * --12b, --e4b), --model=<id>, and --thinking=<level>.
+ */
+function resolveCliModel(argv = process.argv.slice(2), defaultModelId = DEFAULT_GEMINI_MODEL) {
+  const cliThinking = resolveThinkingLevelFromArgs(argv);
+
+  const attachThinking = (spec) => {
+    if (cliThinking && spec.provider === 'gemini') {
+      return {
+        ...spec,
+        generationConfig: {
+          ...(spec.generationConfig || {}),
+          thinkingConfig: {
+            ...(spec.generationConfig?.thinkingConfig || {}),
+            thinkingLevel: cliThinking
+          }
+        }
+      };
+    }
+    return spec;
+  };
+
+  // 1. Explicit --model=<id> or --model <id> takes highest priority
+  const eqArg = argv.find(a => a.startsWith('--model='));
+  if (eqArg) {
+    const id = eqArg.split('=').slice(1).join('=').trim();
+    if (id) return attachThinking(getModelSpec(id));
+  }
+  const idx = argv.indexOf('--model');
+  if (idx !== -1 && argv[idx + 1] && !argv[idx + 1].startsWith('--')) {
+    return attachThinking(getModelSpec(argv[idx + 1].trim()));
+  }
+
+  // 2. Scan provider switches (--gemini / --grok) and registered model flags (last wins)
+  let matchedId = null;
+  for (const arg of argv) {
+    if (arg === '--gemini' || arg === '--use-gemini') {
+      matchedId = DEFAULT_GEMINI_MODEL;
+      continue;
+    }
+    if (arg === '--grok' || arg === '--use-grok') {
+      matchedId = DEFAULT_GROK_MODEL;
+      continue;
+    }
+    for (const [id, spec] of Object.entries(MODEL_REGISTRY)) {
+      if (Array.isArray(spec.flags) && spec.flags.includes(arg) && arg !== '--gemini') {
+        matchedId = id;
+      }
+    }
+  }
+
+  return attachThinking(getModelSpec(matchedId || defaultModelId));
+}
 
 // Whisper Configuration (from kitchen-ingest)
 const WHISPER_BIN = path.join(os.homedir(), 'whisper.cpp/build/bin/whisper-cli');
@@ -64,8 +123,9 @@ function shouldIgnoreUrl(url) {
   });
 }
 
-const TRANSCRIPT_MAX_CHARS = process.argv.includes('--transcript=') 
-  ? parseInt(process.argv.find(a => a.startsWith('--transcript='))?.split('=')[1] || '2500') 
+const transcriptArg = process.argv.find(a => a.startsWith('--transcript='));
+const TRANSCRIPT_MAX_CHARS = transcriptArg
+  ? parseInt(transcriptArg.split('=')[1] || '2500', 10) || 2500
   : 2500;
 
 const BATCH_SIZE = DEPTH;
@@ -1632,6 +1692,88 @@ async function callGeminiVersifier(modelName, promptText) {
   });
 }
 
+/**
+ * Dispatches bookmark batch curation through model-registry.js so Gemini (default: Helium
+ * with GEMINI_SAFETY_BLOCK_NONE), Grok (--grok), and local llama.cpp (--12b / --e4b) all
+ * share the exact same model flags and conventions as --url= mode, grow-verse-profile.js,
+ * and vertical_thread18.js.
+ */
+async function callBatchCurationLLM(modelSpec, fullPrompt) {
+  let rawMarkdown = '';
+
+  if (modelSpec.provider === 'gemini') {
+    const thinkingLvl = modelSpec.generationConfig?.thinkingConfig?.thinkingLevel || 'default';
+    console.log(`🧠 Curating bookmark batch with Gemini [${modelSpec.id}] (thinking=${thinkingLvl}, safety=BLOCK_NONE)...`);
+    rawMarkdown = await callGeminiText(modelSpec.id, {
+      prompt: fullPrompt,
+      temperature: 1.0,
+      maxOutputTokens: 12288,
+      thinkingLevel: modelSpec.generationConfig?.thinkingConfig?.thinkingLevel,
+      timeoutMs: 180000
+    });
+  } else if (modelSpec.provider === 'local') {
+    const apiModel = modelSpec.apiModel || modelSpec.id;
+    console.log(`🧠 Curating bookmark batch with local llama.cpp [${apiModel}]...`);
+    const response = await fetch('http://localhost:8080/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(180000),
+      body: JSON.stringify({
+        model: apiModel,
+        messages: [{ role: 'user', content: fullPrompt }],
+        chat_template_kwargs: { enable_thinking: false },
+        temperature: modelSpec.generationConfig?.temperature ?? 0.65,
+        max_tokens: 12288
+      })
+    });
+    if (!response.ok) {
+      throw new Error(`Local LLM API error (${response.status}): ${(await response.text()).slice(0, 300)}`);
+    }
+    const apiData = await response.json();
+    rawMarkdown = String(apiData.choices?.[0]?.message?.content || '').trim();
+  } else {
+    const grokModel = modelSpec.id || DEFAULT_GROK_MODEL;
+    console.log(`🧠 Curating bookmark batch with Grok [${grokModel}]...`);
+    const response = await fetch('https://api.x.ai/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${process.env.XAI_API_KEY}`
+      },
+      signal: AbortSignal.timeout(180000),
+      body: JSON.stringify({
+        model: grokModel,
+        messages: [{ role: 'user', content: fullPrompt }],
+        temperature: 1,
+        max_tokens: 12288,
+        reasoning_effort: modelSpec.generationConfig?.reasoning_effort || 'low'
+      })
+    });
+    if (!response.ok) {
+      throw new Error(`Grok API error (${response.status}): ${(await response.text()).slice(0, 300)}`);
+    }
+    const apiData = await response.json();
+    const message = apiData.choices?.[0]?.message || {};
+    rawMarkdown = String(message.content || '').trim();
+    if (!rawMarkdown && message.reasoning_content) {
+      rawMarkdown = String(message.reasoning_content)
+        .replace(/<thought>|<\/thought>|Thinking\.\.\.|\.\.\.done thinking\./gi, '')
+        .trim();
+    }
+  }
+
+  // Strip accidental outer markdown code fence if the model wrapped the full digest
+  const cleaned = rawMarkdown
+    .replace(/^```(?:markdown|md)?\s*\r?\n/i, '')
+    .replace(/\r?\n```\s*$/i, '')
+    .trim();
+
+  if (!cleaned) {
+    throw new Error(`Empty curation output returned by ${modelSpec.id}.`);
+  }
+  return cleaned;
+}
+
 function normalizeSpeakerMatchStr(str) {
   return String(str || '')
     .toLowerCase()
@@ -2422,7 +2564,7 @@ const drawerText = activeSliceInfo ? payloadForChunking : fullText;
 
 // --- Main Standard Loop Code ---
 
-async function processGroupToFolder(groupContent, folderName, enrichedData) {
+async function processGroupToFolder(groupContent, folderName, enrichedData, sourceModelId = DEFAULT_GEMINI_MODEL) {
   const folderPath = path.join(X_OUTPUT_DIR, folderName);
   await fs.mkdir(folderPath, { recursive: true });
 
@@ -2478,7 +2620,14 @@ async function processGroupToFolder(groupContent, folderName, enrichedData) {
     }
   }
 
-  const threadPayload = { thread_id: folderName, title: title || 'Untitled Thread', grok_poem: poem || '', sources: [] };
+  // Keep grok_poem key for downstream compatibility with vertical_thread17_5.js / vertical_thread18.js
+  const threadPayload = {
+    thread_id: folderName,
+    title: title || 'Untitled Thread',
+    source_model: sourceModelId,
+    grok_poem: poem || '',
+    sources: []
+  };
   let plainText = ''; if (title) plainText += `${title}\n\n`; if (poem) plainText += `${poem}\n\n`;
 
   for (let i = 0; i < itemTexts.length; i++) {
@@ -2513,9 +2662,8 @@ async function main() {
 
     const urlArg = process.argv.find(a => a.startsWith('--url='))?.substring(6);
     if (urlArg) {
-      // Default to shared registry DEFAULT_GEMINI_MODEL (gemini-helium) for --url= versification mode
-      // (Standard bookmark batch mode below still uses DEFAULT_MODEL = "grok-4.7")
-      const resolvedModel = resolveModelFromArgs(process.argv.slice(2), DEFAULT_GEMINI_MODEL);
+      // Both --url= versification mode and bookmark batch mode use model-registry.js (default: gemini-helium)
+      const resolvedModel = resolveCliModel(process.argv.slice(2), DEFAULT_GEMINI_MODEL);
       const profileSlug = process.argv.find(a => a.startsWith('--profile='))?.split('=')[1]?.trim() || null;
       const useCriticalLens = process.argv.includes('--lens') || process.argv.includes('--satirize');
       const useSecondaryForm = process.argv.includes('--secondary-form') || process.argv.includes('--alt-form');
@@ -2554,6 +2702,17 @@ async function main() {
       return;
     }
 
+    // Bookmark Batch Mode — unified with model-registry.js (default: DEFAULT_GEMINI_MODEL -> gemini-helium)
+    const batchModelSpec = resolveCliModel(process.argv.slice(2), DEFAULT_GEMINI_MODEL);
+
+    if (batchModelSpec.provider === 'xai' && !process.env.XAI_API_KEY) {
+      throw new Error(`XAI_API_KEY missing for ${batchModelSpec.id}`);
+    }
+    if (batchModelSpec.provider === 'gemini' && !(process.env.GEMINI_API_KEY1 || process.env.GEMINI_API_KEY)) {
+      throw new Error(`GEMINI_API_KEY1 (or GEMINI_API_KEY) missing for ${batchModelSpec.id}`);
+    }
+
+    console.log(`🧠 Bookmark Curation Engine: ${batchModelSpec.label} [${batchModelSpec.id}] (provider=${batchModelSpec.provider})`);
     if (outputLangCode) {
       console.log(`🌐 Output Language Lock : ${resolveOutputLanguage(outputLangCode)} (--lang=${outputLangCode})`);
     }
@@ -2733,30 +2892,22 @@ async function main() {
 
     const now = new Date(); const timestamp = now.toISOString(); const safeTimestamp = timestamp.replace(/[:.]/g, '-');
     
-    const fullPrompt = `You are Grok, an expert curator creating a sophisticated personal blog post from recent bookmarks.
+    const fullPrompt = `You are an expert literary curator, candid analyst, and metrical poet creating a sophisticated personal blog post from recent bookmarks.
 Here are my ${enriched.length} most recent bookmarks (as of ${now.toDateString()}), enriched with Open Graph metadata and (where available) full long-form text from Premium X posts, article bodies, trending topics, threads, and YouTube transcripts:
 ${JSON.stringify(enriched, null, 2)}
-Your task is to produce a high-quality curated post using advanced grouping techniques:- Employ sophisticated thematic analysis: detect latent connections, narrative arcs, opposing viewpoints, chronological progressions, intersections with current events, and deeper conceptual clusters.- Create 5–12 meaningful, thematically coherent groups (aim to include as many bookmarks as possible; prefer more focused clusters over very broad ones while avoiding superficial or forced groupings).- Choose precise, evocative topic names.
-For each group:- Start with "## Topic Name"- Follow immediately with a classical rhymed and metrical poem (e.g., Shakespearean sonnet, Petrarchan sonnet, limerick sequence, heroic couplets, or similar form) that serves as an engaging, insightful preamble capturing the theme, context, and why it matters now. Present the entire poem in italicized Markdown by wrapping the whole poem block between * and * on their own lines (like a block). NEVER add **bold** around the ## group titles — output them exactly as plain ## Title Name.- Then list the relevant bookmarks as bullet points: - **[og_title](url)**: One sharp, engaging sentence description (hooky, informative, and additive; refine og_description or write your own if better).
+Your task is to produce a high-quality curated post using advanced grouping techniques:
+- Employ sophisticated thematic analysis: detect latent connections, narrative arcs, opposing viewpoints, chronological progressions, intersections with current events, and deeper conceptual clusters.
+- Create 5–12 meaningful, thematically coherent groups (aim to include as many bookmarks as possible; prefer more focused clusters over very broad ones while avoiding superficial or forced groupings).
+- Choose precise, evocative topic names.
+For each group:
+- Start with "## Topic Name"
+- Follow immediately with a crisp, truthful, witty classical rhymed and metrical poem (e.g., Shakespearean sonnet, Petrarchan sonnet, limerick sequence, heroic couplets, or similar form) with clean acoustic meter and true end-rhymes that serves as an engaging, insightful preamble capturing the theme, context, and why it matters now. Present the entire poem in italicized Markdown by wrapping the whole poem block between * and * on their own lines (like a block). NEVER add **bold** around the ## group titles — output them exactly as plain ## Title Name.
+- Then list the relevant bookmarks as bullet points: - **[og_title](url)**: One sharp, engaging sentence description (hooky, informative, and additive; refine og_description or write your own if better).
 
 Any true singletons go in a final "## Miscellaneous" section with the same format.${buildLanguageLockBlock(outputLangCode, { isBatch: true })}
 Output EXACTLY the complete clean markdown body for the blog post (starting with the first ## header; no extra text, no introductions, no closing remarks, no separators).`;
 
-    console.log('Calling Grok API...');
-    const response = await fetch('https://api.x.ai/v1/chat/completions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${process.env.XAI_API_KEY}` },
-      body: JSON.stringify({
-        model: DEFAULT_MODEL,
-        messages: [{ role: 'user', content: fullPrompt }],
-        temperature: 1,
-        max_tokens: 12288,  
-        reasoning_effort: "low",
-      })
-    });
-
-    if (!response.ok) throw new Error(`Grok API error: ${response.status}`);
-    const apiData = await response.json(); let markdownBody = apiData.choices[0].message.content.trim();
+    let markdownBody = await callBatchCurationLLM(batchModelSpec, fullPrompt);
 
     let inGlobalPoemBlock = false;
     markdownBody = markdownBody.split('\n').map(line => {
@@ -2790,7 +2941,10 @@ Output EXACTLY the complete clean markdown body for the blog post (starting with
       return line;
     }).join('\n');
 
-    let cleanedBody = markdownBody.replace(/\\*\\*##/g, '##').replace(/##\s+([^\n]+?)\\*\\*/g, '## $1').replace(/\n{3,}/g, '\n\n');
+    let cleanedBody = markdownBody
+      .replace(/\*\*##/g, '##')
+      .replace(/##\s+([^\n]+?)\*\*/g, '## $1')
+      .replace(/\n{3,}/g, '\n\n');
     
     const rawGroups = cleanedBody.split(/(?=^## )/m).map(g => g.trim()).filter(g => g.length > 30);
     console.log(`Raw groups detected: ${rawGroups.length}`);
@@ -2807,16 +2961,33 @@ Output EXACTLY the complete clean markdown body for the blog post (starting with
       if (group.startsWith('## ')) {
         const structuralFolderName = `t${folderCounter}`;
         folderCounter++;
-        await processGroupToFolder(group, structuralFolderName, enriched);
+        await processGroupToFolder(group, structuralFolderName, enriched, batchModelSpec.id);
       }
     }
 
+    const batchAuthorLabel =
+      batchModelSpec.provider === 'xai'
+        ? `Grok (${batchModelSpec.id})`
+        : batchModelSpec.provider === 'local'
+        ? `Gemma4 (${batchModelSpec.id})`
+        : `Gemini (${batchModelSpec.id})`;
+
     const batchLangLine = outputLangCode ? `\noutput_language: ${JSON.stringify(outputLangCode)}` : '';
-    const frontMatter = `---\ntitle: "Links ${timestamp}"\ndate: ${new Date().toISOString()}\nauthor: Grok${batchLangLine}\ntags:\n  - Bookmarks\n---`;
+    const frontMatter = [
+      '---',
+      `title: "Links ${timestamp}"`,
+      `date: ${new Date().toISOString()}`,
+      `author: ${JSON.stringify(batchAuthorLabel)}`,
+      `model: ${JSON.stringify(batchModelSpec.id)}${batchLangLine}`,
+      'tags:',
+      '  - Bookmarks',
+      '---'
+    ].join('\n');
+
     const finalFilePath = path.join(OUTPUT_DIR, `links-${safeTimestamp.toLowerCase()}.md`);
     await fs.mkdir(OUTPUT_DIR, { recursive: true });
     await fs.writeFile(finalFilePath, frontMatter + '\n' + markdownBody + '\n');
-    console.log(`Processed batch successfully. Saved folder structures and main file to: ${finalFilePath}`);
+    console.log(`Processed batch successfully with ${batchModelSpec.id}. Saved folder structures and main file to: ${finalFilePath}`);
   } catch (error) {
     console.error("Fatal exception inside main run tracker:", error);
   }
