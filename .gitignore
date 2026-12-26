@@ -34,6 +34,7 @@ black*
 author*
 *urls.txt
 verse*
+gemini_thread_ledger.json
 
 # Ignore all hidden files...
 .*
